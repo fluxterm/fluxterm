@@ -275,6 +275,27 @@ pub fn load_dotenv_strict() -> Result<(), String> {
     Ok(())
 }
 
+/// 开发构建使用项目内目录，正式构建使用用户主目录下的默认配置目录。
+fn resolve_default_config_root(home: &Path) -> PathBuf {
+    if cfg!(debug_assertions) {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("The Tauri crate must have a project parent directory")
+            .join("target/fluxterm")
+    } else {
+        home.join(DEFAULT_CONFIG_DIR_NAME)
+    }
+}
+
+/// 隔离开发构建的启动定位文件，避免沿用或覆盖正式版的目录选择。
+fn resolve_bootstrap_path(default_root: &Path, fixed_config_dir: &Path) -> PathBuf {
+    if cfg!(debug_assertions) {
+        default_root.join(BOOTSTRAP_FILE_NAME)
+    } else {
+        fixed_config_dir.join(BOOTSTRAP_FILE_NAME)
+    }
+}
+
 /// 初始化进程级配置目录状态。
 pub fn initialize_config_directory_state(
     app: &AppHandle,
@@ -293,8 +314,8 @@ pub fn initialize_config_directory_state(
             error.to_string(),
         )
     })?;
-    let bootstrap_path = fixed_config_dir.join(BOOTSTRAP_FILE_NAME);
-    let default_root = home.join(DEFAULT_CONFIG_DIR_NAME);
+    let default_root = resolve_default_config_root(&home);
+    let bootstrap_path = resolve_bootstrap_path(&default_root, &fixed_config_dir);
 
     let (bootstrap, bootstrap_error) = read_bootstrap(&bootstrap_path);
     let bootstrap_config_root = bootstrap
@@ -306,7 +327,6 @@ pub fn initialize_config_directory_state(
         .map(str::to_string);
     let environment_value = std::env::var(CONFIG_DIR_ENV_KEY).ok();
     let (active_root, source, resolve_error) = resolve_startup_root(
-        &home,
         &default_root,
         environment_value.as_deref(),
         bootstrap.as_ref(),
@@ -336,8 +356,8 @@ pub fn initialize_config_directory_state(
     })
 }
 
+/// 按环境变量、启动定位文件、默认目录的顺序解析，并拒绝相对路径覆盖。
 fn resolve_startup_root(
-    home: &Path,
     default_root: &Path,
     environment_value: Option<&str>,
     bootstrap: Option<&BootstrapFile>,
@@ -347,12 +367,17 @@ fn resolve_startup_root(
         let trimmed = value.trim();
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
-            let resolved = if path.is_absolute() {
-                path
-            } else {
-                home.join(path)
-            };
-            return (resolved, ConfigDirectorySource::Environment, None);
+            if !path.is_absolute() {
+                return (
+                    default_root.to_path_buf(),
+                    ConfigDirectorySource::Environment,
+                    Some(EngineError::new(
+                        "config_dir_env_not_absolute",
+                        "FLUXTERM_CONFIG_DIR must be an absolute path",
+                    )),
+                );
+            }
+            return (path, ConfigDirectorySource::Environment, None);
         }
         log_event!(
             LogLevel::Warn,
@@ -629,8 +654,8 @@ pub fn resolve_serial_groups_path(app: &AppHandle) -> Result<PathBuf, EngineErro
 mod tests {
     use super::{
         BootstrapFile, CUSTOM_CONFIG_DIR_NAME, ConfigDirectorySnapshot, ConfigDirectorySource,
-        ConfigDirectoryState, normalize_bootstrap_locale, read_bootstrap, resolve_startup_root,
-        validate_directory,
+        ConfigDirectoryState, normalize_bootstrap_locale, read_bootstrap, resolve_bootstrap_path,
+        resolve_default_config_root, resolve_startup_root, validate_directory,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -639,6 +664,86 @@ mod tests {
 
     fn test_root() -> PathBuf {
         std::env::temp_dir().join(format!("fluxterm-config-path-test-{}", Uuid::new_v4()))
+    }
+
+    /// 默认配置与启动定位文件按构建模式隔离，开发目录固定于源码所在项目。
+    #[test]
+    fn default_config_and_bootstrap_paths_follow_build_mode() {
+        let root = test_root();
+        let home = root.join("home");
+        let fixed_config_dir = root.join("app-config");
+        let default_root = resolve_default_config_root(&home);
+        let bootstrap_path = resolve_bootstrap_path(&default_root, &fixed_config_dir);
+
+        if cfg!(debug_assertions) {
+            let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("project root");
+            assert_eq!(default_root, project_root.join("target/fluxterm"));
+            assert_eq!(bootstrap_path, default_root.join("bootstrap.json"));
+            assert!(!bootstrap_path.starts_with(&fixed_config_dir));
+        } else {
+            assert_eq!(default_root, home.join(".vust/fluxterm"));
+            assert_eq!(bootstrap_path, fixed_config_dir.join("bootstrap.json"));
+        }
+        assert!(default_root.is_absolute());
+    }
+
+    /// 未提供环境覆盖或启动目录选择时使用当前构建的默认目录。
+    #[test]
+    fn startup_uses_default_without_directory_overrides() {
+        let default_root = resolve_default_config_root(&test_root().join("home"));
+        for environment_value in [None, Some(""), Some("   ")] {
+            let (resolved, source, error) =
+                resolve_startup_root(&default_root, environment_value, None, None);
+            assert_eq!(resolved, default_root);
+            assert_eq!(source, ConfigDirectorySource::Default);
+            assert!(error.is_none());
+        }
+    }
+
+    /// 相对路径和波浪号路径必须报错，不能回退到已保存目录或创建相对目录。
+    #[test]
+    fn relative_environment_directory_is_rejected() {
+        let root = test_root();
+        let default_root = root.join("default");
+        let bootstrap = BootstrapFile {
+            version: 1,
+            config_dir: Some(root.join("saved/fluxterm")),
+            locale: None,
+        };
+        let mut relative_paths = vec!["relative/config", "~/fluxterm", " .vust/fluxterm-dev "];
+        if cfg!(windows) {
+            relative_paths.extend(["C:fluxterm", "\\fluxterm"]);
+        }
+        for value in relative_paths {
+            let (resolved, source, error) =
+                resolve_startup_root(&default_root, Some(value), Some(&bootstrap), None);
+            assert_eq!(resolved, default_root);
+            assert_eq!(source, ConfigDirectorySource::Environment);
+            assert!(
+                error
+                    .expect("relative path error")
+                    .to_string()
+                    .contains("absolute path")
+            );
+        }
+        assert!(!root.exists());
+    }
+
+    /// 绝对路径允许位于主目录之外，并清理环境变量值两端的空白。
+    #[test]
+    fn absolute_environment_directory_outside_home_is_accepted() {
+        let root = test_root();
+        let home = root.join("home");
+        let environment_root = root.join("other/config");
+        let value = format!("  {}  ", environment_root.display());
+        let (resolved, source, error) =
+            resolve_startup_root(&home.join(".vust/fluxterm"), Some(&value), None, None);
+        assert_eq!(resolved, environment_root);
+        assert!(!resolved.starts_with(&home));
+        assert_eq!(source, ConfigDirectorySource::Environment);
+        assert!(error.is_none());
     }
 
     #[test]
@@ -681,7 +786,6 @@ mod tests {
         };
 
         let (resolved, source, error) = resolve_startup_root(
-            &home,
             &home.join(".vust/fluxterm"),
             Some(environment_root.to_string_lossy().as_ref()),
             Some(&bootstrap),
@@ -704,13 +808,8 @@ mod tests {
             locale: Some("zh-CN".to_string()),
         };
 
-        let (resolved, source, error) = resolve_startup_root(
-            &home,
-            &home.join(".vust/fluxterm"),
-            None,
-            Some(&bootstrap),
-            None,
-        );
+        let (resolved, source, error) =
+            resolve_startup_root(&home.join(".vust/fluxterm"), None, Some(&bootstrap), None);
 
         assert_eq!(resolved, user_parent.join(CUSTOM_CONFIG_DIR_NAME));
         assert_eq!(source, ConfigDirectorySource::User);
