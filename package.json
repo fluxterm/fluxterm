@@ -76,5 +76,5 @@
     "typescript-eslint": "^8.59.0",
     "vite": "8.2.2"
   },
-  "packageManager": "pnpm@10.28.0"
+  "packageManager": "pnpm@12.29.0"
 }
