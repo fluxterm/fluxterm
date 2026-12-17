@@ -4,8 +4,6 @@
 
 本规范定义 FluxTerm 的运行单元边界、窗口生命周期、通信契约与目录归属。
 
-该文档是窗口模型的唯一细则来源；`ARCHITECTURE_V1.md` 保留高层总览。
-
 ## 2. 运行单元定义
 
 ### 2.1 Main（主窗口）
@@ -50,8 +48,6 @@
 3. SubApp 可维护自身业务状态，但窗口生命周期由 Main 协调
 
 ### 4.2 Widget 协议
-
-沿用 `docs/floating-panel-snapshot-pattern.md`：
 
 1. Main 广播最小快照
 2. 浮动 Widget 请求并消费快照

@@ -7,7 +7,6 @@ This repository contains FluxTerm, a Tauri-based terminal app with a Rust backen
 - `src/`: Frontend source (React + TypeScript). UI components, hooks, and utilities live here.
 - `crates/engine/`: Core engine for SSH/SFTP and terminal features.
 - `src-tauri/`: Tauri desktop shell.
-- `ARCHITECTURE_V1.md`: High-level architecture notes.
 - `docs/window-app-model.md`: Window model and ownership rules for Main/Widget/SubApp.
 
 ## Window Model & Code Ownership
@@ -47,7 +46,6 @@ This repository contains FluxTerm, a Tauri-based terminal app with a Rust backen
 - Add Chinese documentation comments for frontend/backend functions, structs, and modules; Rust docs must use `//!` and `///` and comply with `cargo doc` conventions.
 - CHANGELOG entries should be user-facing; avoid implementation details and internal refactors.
 - Please use Chinese for document content (including README and design documents).
-- For terminal AI assistant scope, context ownership, and prompt boundaries, follow docs/ai-context-contract.md.
 
 ## Commit & Pull Request Guidelines
 
@@ -63,7 +61,6 @@ For pull requests:
 ## Configuration Tips
 
 - `tsconfig.json` and `vite.config.ts` define path aliases and build settings.
-- `ARCHITECTURE_V1.md` documents the design intent; update it when you introduce structural changes.
 
 ## Development Process
 
