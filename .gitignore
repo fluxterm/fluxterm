@@ -29,3 +29,6 @@ dist-ssr
 
 # Local skills/config
 .agents/
+
+# KnowTrace project binding
+/.knowtrace.toml
