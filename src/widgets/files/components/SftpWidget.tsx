@@ -365,13 +365,7 @@ export default function SftpWidget({
                     level: "error",
                     message,
                   });
-                  logWarn("file.manager.open.failed", {
-                    error: {
-                      code: "file_manager_open_failed",
-                      message: "File manager open failed",
-                      detail: errorMessage,
-                    },
-                  });
+                  logWarn("ui", "Failed to open file manager", errorMessage);
                 } finally {
                   closeActionsMenu();
                 }

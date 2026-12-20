@@ -29,11 +29,10 @@ pub mod utils;
 use std::sync::Arc;
 
 use fluxterm_engine::Engine;
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::log_line;
 #[cfg(feature = "performance-telemetry")]
 use fluxterm_performance_telemetry::install_global_sink;
 use log::LevelFilter;
-use serde_json::json;
 use tauri::Manager;
 use tauri_plugin_log::{Target, TargetKind};
 
@@ -99,9 +98,24 @@ use crate::remote_edit::RemoteEditState;
 use crate::resource_monitor::ResourceMonitorState;
 use crate::state::{EngineState, SecurityState, SerialState};
 
-fn resolve_log_level() -> (LevelFilter, Option<String>) {
+/// 使用日志插件的本地时区策略，让启动失败和常规日志共享时间格式。
+fn log_timestamp() -> String {
+    let now = tauri_plugin_log::TimezoneStrategy::UseLocal.get_now();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
+}
+
+/// 无效配置回退到 INFO，只保留告警标记，避免原始环境变量进入输出。
+fn resolve_log_level() -> (LevelFilter, bool) {
     let Ok(raw) = std::env::var("FLUXTERM_LOG_LEVEL") else {
-        return (LevelFilter::Info, None);
+        return (LevelFilter::Info, false);
     };
     let normalized = raw.trim().to_ascii_lowercase();
     let level = match normalized.as_str() {
@@ -111,15 +125,19 @@ fn resolve_log_level() -> (LevelFilter, Option<String>) {
         "warn" => LevelFilter::Warn,
         "error" => LevelFilter::Error,
         "off" => LevelFilter::Off,
-        _ => return (LevelFilter::Info, Some(raw)),
+        _ => return (LevelFilter::Info, true),
     };
-    (level, None)
+    (level, false)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Err(message) = crate::config_paths::load_dotenv_strict() {
-        eprintln!("{message}");
+        // 此时日志插件尚未初始化，只能输出到标准错误。
+        eprintln!(
+            "{}",
+            fluxterm_logging::format_line(&log_timestamp(), log::Level::Error, "fluxterm", message)
+        );
         std::process::exit(1);
     }
     let (log_level, invalid_log_level) = resolve_log_level();
@@ -198,6 +216,15 @@ pub fn run() {
         .plugin(
             tauri_plugin_log::Builder::new()
                 .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
+                .format(|out, message, record| {
+                    let line = fluxterm_logging::format_line(
+                        &log_timestamp(),
+                        record.level(),
+                        record.target(),
+                        &message.to_string(),
+                    );
+                    out.finish(format_args!("{line}"));
+                })
                 // 单文件上限为 10 MiB，另保留最近 5 个归档文件。
                 .max_file_size(10 * 1024 * 1024)
                 .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(5))
@@ -318,18 +345,8 @@ pub fn run() {
     let app = builder
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
-    if let Some(value) = invalid_log_level {
-        log_event!(
-            LogLevel::Warn,
-            "logging.configuration.invalid",
-            json!({
-                "error": {
-                    "code": "logging_level_invalid",
-                    "message": "Logging level is invalid",
-                    "detail": value,
-                }
-            }),
-        );
+    if invalid_log_level {
+        log_line!(Warn, "config", "Invalid log level, using INFO");
     }
     app.run(|_app, event| {
         if matches!(event, tauri::RunEvent::Exit) {

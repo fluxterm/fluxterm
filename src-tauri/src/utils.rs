@@ -11,8 +11,7 @@ use std::io::Write;
 use std::path::Path;
 
 use fluxterm_engine::EngineError;
-use fluxterm_logging::{LogLevel, log_event};
-use serde_json::json;
+use fluxterm_logging::{log_line, size};
 
 /// 原子级写入文件。
 ///
@@ -39,12 +38,7 @@ pub fn write_atomic<P: AsRef<Path>>(path: P, content: &str) -> Result<(), Engine
                 err.to_string(),
             )
         })?;
-        log_event!(
-            LogLevel::Debug,
-            "file.write.directory.created",
-            None,
-            json!({}),
-        );
+        log_line!(Debug, "config", "Created parent directory");
     }
 
     let temp_path = path.with_extension("tmp");
@@ -83,13 +77,11 @@ pub fn write_atomic<P: AsRef<Path>>(path: P, content: &str) -> Result<(), Engine
         )
     })?;
 
-    log_event!(
-        LogLevel::Debug,
-        "file.write.atomic.succeeded",
-        None,
-        json!({
-            "size": content.len(),
-        }),
+    log_line!(
+        Debug,
+        "config",
+        "Saved file atomically (size={})",
+        size(content.len() as u64)
     );
 
     Ok(())

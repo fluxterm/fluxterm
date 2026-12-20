@@ -12,14 +12,13 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::{duration, log_line};
 use fluxterm_performance_telemetry::{
     DeviceIdentity, MetricBatch, PerformanceDomain, PerformanceTelemetrySink, RecordOutcome,
     Source, StreamDescriptor, StreamOutcome, encode_stream_closed, encode_stream_opened,
     encode_stream_snapshot, unix_time_ms, validate_metric,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use uuid::Uuid;
 
 use crate::config_paths::{
@@ -96,17 +95,13 @@ pub struct ConfigError {
 impl ConfigError {
     /// 记录一次配置告警。
     pub fn log(&self) {
-        log_event!(
-            LogLevel::Warn,
-            "performance.telemetry.configuration.failed",
-            None,
-            json!({
-                "error": {
-                    "code": self.code,
-                    "message": self.message,
-                    "detail": self.detail,
-                }
-            }),
+        log_line!(
+            Warn,
+            "telemetry",
+            "{}: {} (code={})",
+            self.message,
+            self.detail,
+            self.code
         );
     }
 }
@@ -587,14 +582,11 @@ impl PerformanceTelemetryService {
                 )
             })?;
 
-        log_event!(
-            LogLevel::Info,
-            "performance.telemetry.sender.ready",
-            None,
-            json!({
-                "intervalMs": config.interval_ms,
-                "domainCount": config.domains.len(),
-            }),
+        log_line!(
+            Info,
+            "telemetry",
+            "Telemetry sender ready (interval={})",
+            duration(Duration::from_millis(config.interval_ms))
         );
         Ok(Arc::new(Self {
             enabled: true,
@@ -768,29 +760,14 @@ fn send_datagram(
                 .fetch_add(bytes as u64, Ordering::Relaxed);
             if *failed_state {
                 *failed_state = false;
-                log_event!(
-                    LogLevel::Info,
-                    "performance.telemetry.sender.recovered",
-                    None,
-                    json!({}),
-                );
+                log_line!(Info, "telemetry", "Telemetry sender recovered");
             }
         }
         Err(_) => {
             counters.send_failed.fetch_add(1, Ordering::Relaxed);
             if !*failed_state {
                 *failed_state = true;
-                log_event!(
-                    LogLevel::Warn,
-                    "performance.telemetry.sender.failed",
-                    None,
-                    json!({
-                        "error": {
-                            "code": "performance_telemetry_udp_send_failed",
-                            "message": "Performance telemetry UDP send failed",
-                        }
-                    }),
-                );
+                log_line!(Warn, "telemetry", "Failed to send telemetry via UDP");
             }
         }
     }

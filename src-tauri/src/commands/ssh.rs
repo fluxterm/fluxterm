@@ -10,9 +10,8 @@ use fluxterm_engine::{
     AuthType, EngineError, ExpectedHostKey, HostProfile, JumpHostProfile, JumpHostSpec, Session,
     TerminalSize, probe_host_key,
 };
-use fluxterm_logging::{LogLevel, create_operation_id, log_event};
+use fluxterm_logging::{duration, endpoint, log_line};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::ai::{AiRuntimeState, register_remote_session};
@@ -58,35 +57,18 @@ pub async fn ssh_connect(
     ai_state: State<'_, AiRuntimeState>,
     profile: HostProfile,
     size: TerminalSize,
-    operation_id: Option<String>,
 ) -> Result<Session, EngineError> {
-    let operation_id = operation_id
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(create_operation_id);
     let started_at = Instant::now();
     let plan = match resolve_ssh_connect_plan(&app, &security, &profile).await {
         Ok(plan) => plan,
         Err(error) => {
-            log_event!(
-                LogLevel::Warn,
-                "ssh.session.plan.failed",
-                Some(operation_id.as_str()),
-                json!({
-                    "profileId": &profile.id,
-                    "host": &profile.host,
-                    "user": &profile.username,
-                    "port": profile.port,
-                    "authType": format!("{:?}", profile.auth_type),
-                    "connectionPurpose": "session",
-                    "durationMs": u64::try_from(started_at.elapsed().as_millis())
-                        .unwrap_or(u64::MAX),
-                    "stage": "connectionPlan",
-                    "error": {
-                        "code": &error.code,
-                        "message": &error.message,
-                        "detail": &error.details,
-                    }
-                }),
+            log_line!(
+                Warn,
+                "session",
+                "Failed to prepare SSH connection to {}{} (duration={})",
+                endpoint(&profile.host, profile.port),
+                error.log_cause(),
+                duration(started_at.elapsed())
             );
             return Err(error);
         }
@@ -96,7 +78,6 @@ pub async fn ssh_connect(
         plan.profile.clone(),
         plan.expected_host_key,
         plan.jump_spec,
-        operation_id,
         size,
         on_event,
     )?;

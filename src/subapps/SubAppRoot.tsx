@@ -321,15 +321,11 @@ export default function SubAppRoot() {
         await waitForNextPaint(2);
         if (disposed) return;
         setSubAppWindowAppearanceReady(true);
-        logWarn("subapp.background.media.load.failed", {
-          subappId: subAppId ?? "unknown",
-          mediaType: normalizedBackgroundMediaType,
-          error: {
-            code: "subapp_background_media_load_failed",
-            message: "Sub-application background media could not be loaded",
-            detail: extractErrorMessage(error),
-          },
-        });
+        logWarn(
+          "window",
+          "Sub-application background media could not be loaded",
+          extractErrorMessage(error),
+        );
       }
     })();
 

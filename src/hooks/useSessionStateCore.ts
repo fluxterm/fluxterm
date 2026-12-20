@@ -2,12 +2,12 @@
  * 会话状态核心 Hook。
  * 职责：维护会话状态机、连接生命周期、日志与事件处理。
  */
+import { createSerialConnectId } from "@/features/serial/core/commands";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createAppEvent,
   type CreateAppEventInput,
 } from "@/features/events/core/appEvents";
-import { createOperationId, logWarn } from "@/shared/logging";
 import type { Translate } from "@/i18n";
 import type {
   AppEvent,
@@ -497,7 +497,6 @@ export default function useSessionState({
     return await invokeTauriCommand<Session>("ssh_connect", {
       profile,
       size: { cols, rows },
-      operationId: createOperationId(),
     });
   }
 
@@ -752,16 +751,6 @@ export default function useSessionState({
             },
             details: payload.error ? { ...payload.error } : undefined,
           });
-          if (serialSession) {
-            logWarn("serial.session.failed", {
-              sessionId: payload.sessionId,
-              error: {
-                code: payload.error?.code ?? "serial_session_failed",
-                message: "Serial session failed",
-                detail: payload.error?.message,
-              },
-            });
-          }
           if (!isLocalSession(payload.sessionId) && !serialSession) {
             disconnectSessionRef.current(payload.sessionId).catch(() => {});
           }
@@ -1101,7 +1090,7 @@ export default function useSessionState({
         const nextSession = await invokeTauriCommand<Session>(
           "serial_connect",
           {
-            operationId: createOperationId(),
+            operationId: createSerialConnectId(),
             profile,
           },
         );

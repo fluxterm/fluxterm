@@ -270,6 +270,7 @@ function checkFile(path) {
   const relativePath = relative(root, path).replaceAll("\\", "/");
   const callPatterns = isRust
     ? [
+        "log_line!",
         "EngineError::new",
         "EngineError::with_detail",
         "EngineError::localized",

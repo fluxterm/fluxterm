@@ -2656,13 +2656,11 @@ export default function ConfigModal({
                       level: "error",
                       message: t("config.directory.configOpenFailed"),
                     });
-                    logWarn("config.directory.open.failed", {
-                      error: {
-                        code: "config_directory_open_failed",
-                        message: "Configuration directory could not be opened",
-                        detail: extractErrorMessage(error),
-                      },
-                    });
+                    logWarn(
+                      "config",
+                      "Configuration directory could not be opened",
+                      extractErrorMessage(error),
+                    );
                   }
                 })();
               }}
@@ -2723,13 +2721,11 @@ export default function ConfigModal({
                     level: "error",
                     message: t("config.directory.dataOpenFailed"),
                   });
-                  logWarn("data.directory.open.failed", {
-                    error: {
-                      code: "data_directory_open_failed",
-                      message: "Application data directory could not be opened",
-                      detail: extractErrorMessage(error),
-                    },
-                  });
+                  logWarn(
+                    "config",
+                    "Application data directory could not be opened",
+                    extractErrorMessage(error),
+                  );
                 }
               })();
             }}

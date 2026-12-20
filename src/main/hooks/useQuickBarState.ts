@@ -243,18 +243,13 @@ export default function useQuickBarState(t: Translate): UseQuickBarStateResult {
       setShowGroupTitle(normalized.showGroupTitle ?? true);
       setGroups(normalized.groups);
       setCommands(normalized.commands);
-      logDebug("quickbar.loaded", {
-        groups: normalized.groups.length,
-        commands: normalized.commands.length,
-      });
+      logDebug("ui", "Quick bar loaded");
     } catch (error) {
-      logWarn("quickbar.load.failed", {
-        error: {
-          code: "quickbar_load_failed",
-          message: "Quick bar configuration could not be loaded",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn(
+        "ui",
+        "Quick bar configuration could not be loaded",
+        extractErrorMessage(error),
+      );
     } finally {
       loadedRef.current = true;
     }
@@ -312,15 +307,13 @@ export default function useQuickBarState(t: Translate): UseQuickBarStateResult {
         try {
           await saveConfig(currentConfig);
           lastSavedConfigRef.current = configStr;
-          logDebug("quickbar.persisted");
+          logDebug("ui", "Quick bar saved");
         } catch (error) {
-          logWarn("quickbar.save.failed", {
-            error: {
-              code: "quickbar_save_failed",
-              message: "Quick bar configuration could not be saved",
-              detail: extractErrorMessage(error),
-            },
-          });
+          logWarn(
+            "ui",
+            "Quick bar configuration could not be saved",
+            extractErrorMessage(error),
+          );
           throw error;
         }
       })();

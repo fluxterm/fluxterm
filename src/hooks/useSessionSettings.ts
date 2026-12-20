@@ -289,19 +289,13 @@ export default function useSessionSettings(): UseSessionSettingsResult {
           ),
         );
       }
-      logDebug("session.settings.loaded", {
-        keyCount: Object.keys(parsed ?? {}).length,
-        resourceMonitorEnabled: parsed?.resourceMonitorEnabled === true,
-        terminalPathSyncEnabled: parsed?.terminalPathSyncEnabled === true,
-      });
+      logDebug("config", "Session settings loaded");
     } catch (error) {
-      logWarn("session.settings.load.failed", {
-        error: {
-          code: "session_settings_load_failed",
-          message: "Session settings could not be loaded",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn(
+        "config",
+        "Session settings could not be loaded",
+        extractErrorMessage(error),
+      );
     } finally {
       loadedRef.current = true;
       setSessionSettingsLoaded(true);
@@ -372,17 +366,15 @@ export default function useSessionSettings(): UseSessionSettingsResult {
           await saveSessionSettings(currentConfig);
           lastSavedConfigRef.current = configStr;
           setSaveState("saved");
-          logDebug("session.settings.persisted");
+          logDebug("config", "Session settings saved");
         } catch (error) {
           setSaveState("error");
           setSaveError(extractErrorMessage(error));
-          logWarn("session.settings.save.failed", {
-            error: {
-              code: "session_settings_save_failed",
-              message: "Session settings could not be saved",
-              detail: extractErrorMessage(error),
-            },
-          });
+          logWarn(
+            "config",
+            "Session settings could not be saved",
+            extractErrorMessage(error),
+          );
           throw error;
         }
       })();

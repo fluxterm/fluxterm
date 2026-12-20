@@ -73,6 +73,32 @@ pub struct EngineError {
 }
 
 impl EngineError {
+    /// 业务错误按稳定错误码分类，底层异常只用于匹配安全的原因短语。
+    pub fn log_cause(&self) -> &'static str {
+        match self.code.as_str() {
+            "serial_port_in_use" => ": Port busy or access denied",
+            "serial_connect_timeout" => ": Connection timed out",
+            "serial_read_failed" => ": Read failed",
+            "serial_write_failed" => ": Write failed",
+            "ssh_auth_failed" => ": Authentication failed",
+            "ssh_pty_failed" => ": PTY request failed",
+            "ssh_channel_open_failed" => ": Session channel unavailable",
+            "ssh_shell_failed" => ": Shell startup failed",
+            "proxy_not_found" => ": Proxy not found",
+            "proxy_shutdown_timeout" => ": Shutdown timed out",
+            "resource_monitor_unsupported" => ": Unsupported platform",
+            "sftp_terminal_progress_missing" => ": Missing final transfer status",
+            _ => {
+                let detail = fluxterm_logging::cause(self.details.as_deref().unwrap_or_default());
+                if detail.is_empty() {
+                    fluxterm_logging::cause(&self.message)
+                } else {
+                    detail
+                }
+            }
+        }
+    }
+
     /// 创建仅包含错误码与消息的错误。
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         let code = code.into();

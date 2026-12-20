@@ -2,6 +2,14 @@
 import type { SerialPortInfo, SerialProfile } from "@/types";
 import { invokeTauriCommand } from "@/shared/tauri/commands";
 
+/** 串口连接及取消必须共用同一请求标识，兼容缺少 randomUUID 的 Webview。 */
+export function createSerialConnectId(): string {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+}
+
 /** 枚举当前系统串口。 */
 export function listSerialPorts() {
   return invokeTauriCommand<SerialPortInfo[]>("serial_port_list");

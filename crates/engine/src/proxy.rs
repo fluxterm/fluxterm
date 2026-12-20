@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -29,7 +28,7 @@ use crate::proxy_error_codes::{
 use crate::types::{
     EngineEvent, EventCallback, ProxyAuth, ProxyProtocol, ProxyRuntime, ProxySpec, ProxyStatus,
 };
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::{duration, log_line};
 
 const MAX_ACTIVE_CONNECTIONS: u32 = 256;
 const HANDSHAKE_TIMEOUT_SEC: u64 = 8;
@@ -40,18 +39,9 @@ const CLOSE_FORCE_ABORT_WAIT_MS: u64 = 500;
 /// 流量上报节流间隔，避免高吞吐时事件风暴导致 UI 抖动与日志噪音。
 const TRAFFIC_UPDATE_INTERVAL_MS: u64 = 200;
 
-#[derive(Clone)]
-struct ProxyLogContext {
-    operation_id: Option<String>,
-    proxy_id: String,
-    protocol: ProxyProtocol,
-    bind_host: String,
-    bind_port: u16,
-}
-
-#[derive(Clone)]
+/// 连接诊断使用监听地址，任务标识仍供运行状态关联。
 struct ConnectionLogContext {
-    proxy: ProxyLogContext,
+    listener: String,
     connection_id: String,
     peer_addr: Option<String>,
 }
@@ -78,7 +68,6 @@ impl ProxyHandle {
 pub async fn open_proxy(
     spec: ProxySpec,
     on_event: EventCallback,
-    operation_id: Option<&str>,
 ) -> Result<ProxyHandle, EngineError> {
     let proxy_id = Uuid::new_v4().to_string();
     let runtime = Arc::new(Mutex::new(ProxyRuntime {
@@ -114,13 +103,7 @@ pub async fn open_proxy(
         guard.last_error = None;
     }
     let snapshot = runtime.lock().await.clone();
-    let proxy_log_ctx = ProxyLogContext {
-        operation_id: operation_id.map(ToString::to_string),
-        proxy_id: proxy_id.clone(),
-        protocol: spec.protocol,
-        bind_host: snapshot.bind_host.clone(),
-        bind_port: snapshot.bind_port,
-    };
+    let listener_address = fluxterm_logging::endpoint(&snapshot.bind_host, snapshot.bind_port);
     emit_proxy_update(&on_event, &runtime).await;
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -132,7 +115,7 @@ pub async fn open_proxy(
     let stop_tx_for_accept = stop_tx.clone();
     let connection_limit = Arc::new(Semaphore::new(MAX_ACTIVE_CONNECTIONS as usize));
     let connection_limit_for_accept = Arc::clone(&connection_limit);
-    let proxy_log_ctx_for_loop = proxy_log_ctx.clone();
+
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -144,22 +127,7 @@ pub async fn open_proxy(
                 accepted = listener.accept() => {
                     let Ok((stream, peer_addr)) = accepted else {
                         let err = EngineError::new(PROXY_ACCEPT_FAILED_CODE, "Failed to accept the proxy connection");
-                        log_event!(
-                            LogLevel::Error,
-                            "proxy.runtime.accept.failed",
-                            proxy_log_ctx_for_loop.operation_id.as_deref(),
-                            json!({
-                                "proxyId": proxy_log_ctx_for_loop.proxy_id,
-                                "protocol": proxy_log_ctx_for_loop.protocol,
-                                "bindHost": proxy_log_ctx_for_loop.bind_host,
-                                "bindPort": proxy_log_ctx_for_loop.bind_port,
-                                "error": {
-                                    "code": err.code.clone(),
-                                    "message": "Proxy runtime failed",
-                                    "detail": err.details.clone().unwrap_or(err.message.clone()),
-                                }
-                            }),
-                        );
+                        log_line!(Error, "proxy", "Failed to accept connection on {}{}", listener_address, err.log_cause());
                         let mut guard = runtime_for_loop.lock().await;
                         guard.last_error = Some(err);
                         drop(guard);
@@ -167,23 +135,7 @@ pub async fn open_proxy(
                         break;
                     };
                     let Ok(connection_permit) = Arc::clone(&connection_limit_for_accept).try_acquire_owned() else {
-                        log_event!(
-                            LogLevel::Debug,
-                            "proxy.connection.failed",
-                            proxy_log_ctx_for_loop.operation_id.as_deref(),
-                            json!({
-                                "proxyId": proxy_log_ctx_for_loop.proxy_id,
-                                "protocol": proxy_log_ctx_for_loop.protocol,
-                                "bindHost": proxy_log_ctx_for_loop.bind_host,
-                                "bindPort": proxy_log_ctx_for_loop.bind_port,
-                                "peerAddr": peer_addr.to_string(),
-                                "error": {
-                                    "code": PROXY_CONNECTION_LIMIT_EXCEEDED_CODE,
-                                    "message": "The connection limit has been reached",
-                                },
-                                "maxActiveConnections": MAX_ACTIVE_CONNECTIONS,
-                            }),
-                        );
+                        log_line!(Debug, "proxy", "Connection limit reached on {} (limit={})", listener_address, MAX_ACTIVE_CONNECTIONS);
                         let mut guard = runtime_for_loop.lock().await;
                         guard.last_error = Some(EngineError::new(
                             PROXY_CONNECTION_LIMIT_EXCEEDED_CODE,
@@ -200,7 +152,7 @@ pub async fn open_proxy(
                     let spec_for_conn = spec.clone();
                     let conn_task_id = Uuid::new_v4().to_string();
                     let conn_log_ctx = ConnectionLogContext {
-                        proxy: proxy_log_ctx_for_loop.clone(),
+                        listener: listener_address.clone(),
                         connection_id: conn_task_id.clone(),
                         peer_addr: Some(peer_addr.to_string()),
                     };
@@ -221,27 +173,10 @@ pub async fn open_proxy(
                             ) => result,
                         };
                         match handled {
-                            Ok((bytes_out, bytes_in)) => {
-                                log_event!(
-                                    LogLevel::Debug,
-                                    "proxy.connection.succeeded",
-                                    conn_log_ctx.proxy.operation_id.as_deref(),
-                                    json!({
-                                        "proxyId": conn_log_ctx.proxy.proxy_id,
-                                        "connectionId": conn_log_ctx.connection_id,
-                                        "protocol": conn_log_ctx.proxy.protocol,
-                                        "bindHost": conn_log_ctx.proxy.bind_host,
-                                        "bindPort": conn_log_ctx.proxy.bind_port,
-                                        "peerAddr": conn_log_ctx.peer_addr,
-                                        "bytesOut": bytes_out,
-                                        "bytesIn": bytes_in,
-                                        "durationMs": started_at.elapsed().as_millis(),
-                                    }),
-                                );
+                            Ok(_) => {
+                                log_line!(Debug, "proxy", "Connection completed on {} (duration={})", conn_log_ctx.listener, duration(started_at.elapsed()));
                             }
                             Err(err) => {
-                                let err_code = err.code.clone();
-                                let err_message = err.message.clone();
                                 let err_detail = err.details.clone();
                                 let peer_addr = conn_log_ctx
                                     .peer_addr
@@ -257,25 +192,7 @@ pub async fn open_proxy(
                                     detail_segments.push(detail);
                                 }
                                 let enriched_detail = detail_segments.join("; ");
-                                log_event!(
-                                    LogLevel::Debug,
-                                    "proxy.connection.failed",
-                                    conn_log_ctx.proxy.operation_id.as_deref(),
-                                    json!({
-                                        "proxyId": conn_log_ctx.proxy.proxy_id,
-                                        "connectionId": conn_log_ctx.connection_id,
-                                        "protocol": spec_for_conn.protocol,
-                                        "bindHost": spec_for_conn.bind_host,
-                                        "bindPort": spec_for_conn.bind_port,
-                                        "peerAddr": conn_log_ctx.peer_addr,
-                                        "durationMs": started_at.elapsed().as_millis(),
-                                        "error": {
-                                            "code": err_code,
-                                            "message": "Proxy connection failed",
-                                            "detail": err_detail.clone().unwrap_or(err_message.clone()),
-                                        }
-                                    }),
-                                );
+                                log_line!(Debug, "proxy", "Connection failed on {}{} (duration={})", conn_log_ctx.listener, err.log_cause(), duration(started_at.elapsed()));
                                 let mut guard = runtime_for_conn.lock().await;
                                 guard.last_error = Some(EngineError::with_detail(
                                     err.code,
@@ -316,20 +233,11 @@ pub async fn open_proxy(
                 Vec::new()
             } else {
                 let targets = guard.drain().map(|(_, handle)| handle).collect::<Vec<_>>();
-                log_event!(
-                    LogLevel::Warn,
-                    "proxy.runtime.failed",
-                    proxy_log_ctx_for_loop.operation_id.as_deref(),
-                    json!({
-                        "proxyId": proxy_log_ctx_for_loop.proxy_id,
-                        "protocol": proxy_log_ctx_for_loop.protocol,
-                        "bindHost": proxy_log_ctx_for_loop.bind_host,
-                        "bindPort": proxy_log_ctx_for_loop.bind_port,
-                        "error": {
-                            "code": PROXY_SHUTDOWN_TIMEOUT_CODE,
-                            "message": "Graceful shutdown timed out; forcing termination",
-                        },
-                    }),
+                log_line!(
+                    Warn,
+                    "proxy",
+                    "Proxy shutdown timed out on {}",
+                    listener_address
                 );
                 targets
             }
@@ -362,19 +270,12 @@ async fn on_conn_open(
     {
         let mut guard = runtime.lock().await;
         guard.active_connections = guard.active_connections.saturating_add(1);
-        log_event!(
-            LogLevel::Debug,
-            "proxy.connection.opened",
-            conn.proxy.operation_id.as_deref(),
-            json!({
-                "proxyId": guard.proxy_id,
-                "connectionId": conn.connection_id,
-                "protocol": conn.proxy.protocol,
-                "bindHost": conn.proxy.bind_host,
-                "bindPort": conn.proxy.bind_port,
-                "peerAddr": conn.peer_addr,
-                "activeConnections": guard.active_connections,
-            }),
+        log_line!(
+            Debug,
+            "proxy",
+            "Connection opened on {} (active={})",
+            conn.listener,
+            guard.active_connections
         );
     }
     emit_proxy_update(on_event, runtime).await;
@@ -388,19 +289,12 @@ async fn on_conn_close(
     {
         let mut guard = runtime.lock().await;
         guard.active_connections = guard.active_connections.saturating_sub(1);
-        log_event!(
-            LogLevel::Debug,
-            "proxy.connection.closed",
-            conn.proxy.operation_id.as_deref(),
-            json!({
-                "proxyId": guard.proxy_id,
-                "connectionId": conn.connection_id,
-                "protocol": conn.proxy.protocol,
-                "bindHost": conn.proxy.bind_host,
-                "bindPort": conn.proxy.bind_port,
-                "peerAddr": conn.peer_addr,
-                "activeConnections": guard.active_connections,
-            }),
+        log_line!(
+            Debug,
+            "proxy",
+            "Connection closed on {} (active={})",
+            conn.listener,
+            guard.active_connections
         );
     }
     emit_proxy_update(on_event, runtime).await;
@@ -495,19 +389,11 @@ async fn handle_socks5_client(
     on_event: &EventCallback,
     conn: &ConnectionLogContext,
 ) -> Result<(u64, u64), EngineError> {
-    log_event!(
-        LogLevel::Debug,
-        "proxy.handshake.started",
-        conn.proxy.operation_id.as_deref(),
-        json!({
-            "proxyId": conn.proxy.proxy_id,
-            "connectionId": conn.connection_id,
-            "protocol": conn.proxy.protocol,
-            "bindHost": conn.proxy.bind_host,
-            "bindPort": conn.proxy.bind_port,
-            "peerAddr": conn.peer_addr,
-            "handshakeProtocol": "socks5",
-        }),
+    log_line!(
+        Debug,
+        "proxy",
+        "SOCKS5 handshake started on {}",
+        conn.listener
     );
     let handshake = timeout(
         Duration::from_secs(HANDSHAKE_TIMEOUT_SEC),
@@ -517,33 +403,20 @@ async fn handle_socks5_client(
     .map_err(|_| EngineError::new(PROXY_HANDSHAKE_TIMEOUT_CODE, "SOCKS5 handshake timed out"))?;
     let handshake = match handshake {
         Ok(result) => {
-            log_event!(
-                LogLevel::Debug,
-                "proxy.handshake.succeeded",
-                conn.proxy.operation_id.as_deref(),
-                json!({
-                    "proxyId": conn.proxy.proxy_id,
-                    "connectionId": conn.connection_id,
-                    "handshakeProtocol": "socks5",
-                }),
+            log_line!(
+                Debug,
+                "proxy",
+                "SOCKS5 handshake succeeded on {}",
+                conn.listener
             );
             result
         }
         Err(err) => {
-            log_event!(
-                LogLevel::Debug,
-                "proxy.handshake.failed",
-                conn.proxy.operation_id.as_deref(),
-                json!({
-                    "proxyId": conn.proxy.proxy_id,
-                    "connectionId": conn.connection_id,
-                    "handshakeProtocol": "socks5",
-                    "error": {
-                        "code": err.code.clone(),
-                        "message": "Proxy handshake failed",
-                        "detail": err.details.clone().unwrap_or(err.message.clone()),
-                    }
-                }),
+            log_line!(
+                Debug,
+                "proxy",
+                "SOCKS5 handshake failed on {}",
+                conn.listener
             );
             return Err(err);
         }
@@ -947,19 +820,11 @@ async fn handle_http_client(
     on_event: &EventCallback,
     conn: &ConnectionLogContext,
 ) -> Result<(u64, u64), EngineError> {
-    log_event!(
-        LogLevel::Debug,
-        "proxy.handshake.started",
-        conn.proxy.operation_id.as_deref(),
-        json!({
-            "proxyId": conn.proxy.proxy_id,
-            "connectionId": conn.connection_id,
-            "protocol": conn.proxy.protocol,
-            "bindHost": conn.proxy.bind_host,
-            "bindPort": conn.proxy.bind_port,
-            "peerAddr": conn.peer_addr,
-            "handshakeProtocol": "http",
-        }),
+    log_line!(
+        Debug,
+        "proxy",
+        "HTTP handshake started on {}",
+        conn.listener
     );
     let handshake = timeout(
         Duration::from_secs(HANDSHAKE_TIMEOUT_SEC),
@@ -974,34 +839,16 @@ async fn handle_http_client(
     })?;
     let handshake = match handshake {
         Ok(result) => {
-            log_event!(
-                LogLevel::Debug,
-                "proxy.handshake.succeeded",
-                conn.proxy.operation_id.as_deref(),
-                json!({
-                    "proxyId": conn.proxy.proxy_id,
-                    "connectionId": conn.connection_id,
-                    "handshakeProtocol": "http",
-                }),
+            log_line!(
+                Debug,
+                "proxy",
+                "HTTP handshake succeeded on {}",
+                conn.listener
             );
             result
         }
         Err(err) => {
-            log_event!(
-                LogLevel::Debug,
-                "proxy.handshake.failed",
-                conn.proxy.operation_id.as_deref(),
-                json!({
-                    "proxyId": conn.proxy.proxy_id,
-                    "connectionId": conn.connection_id,
-                    "handshakeProtocol": "http",
-                    "error": {
-                        "code": err.code.clone(),
-                        "message": "Proxy handshake failed",
-                        "detail": err.details.clone().unwrap_or(err.message.clone()),
-                    }
-                }),
-            );
+            log_line!(Debug, "proxy", "HTTP handshake failed on {}", conn.listener);
             return Err(err);
         }
     };

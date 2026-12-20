@@ -4,9 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 publish = false
-description = "FluxTerm shared structured logging core"
+description = "FluxTerm shared text logging core"
 
 [dependencies]
 log = { workspace = true }
-serde_json = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }

@@ -77,8 +77,8 @@ for (const name of sourceNames) {
   if (!catalogNames.has(name)) fail(`Rust metric missing in catalog: ${name}`);
 }
 
-if (/fluxterm[_-]logging|log_event!/u.test(crateSource)) {
-  fail("performance telemetry crate must not depend on structured logging");
+if (/fluxterm[_-]logging|log_(?:line|event)!/u.test(crateSource)) {
+  fail("performance telemetry crate must not depend on application logging");
 }
 if (!/app_config_dir\(\)/u.test(configSource)) {
   fail("performance telemetry config must use app_config_dir");

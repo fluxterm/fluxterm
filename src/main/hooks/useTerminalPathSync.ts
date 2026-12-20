@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { scheduleDeferredTask } from "@/hooks/useDeferredEffect";
 import { normalizeLocalPath } from "@/features/sftp/core/path";
 import { extractErrorMessage } from "@/shared/errors/appError";
-import { logDebug, logWarn } from "@/shared/logging";
+import { logInfo, logWarn } from "@/shared/logging";
 import type {
   HostProfile,
   LocalSessionMeta,
@@ -295,12 +295,10 @@ export default function useTerminalPathSync({
             [activeSessionId]: "paused-mismatch",
           }));
         });
-        logWarn("terminal.cwd.sync.paused", {
-          sessionId: activeSessionId,
-          reason: "usernameMismatch",
-          loginUsername,
-          promptUsername,
-        });
+        logWarn(
+          "terminal",
+          "Directory sync paused: Login and prompt users differ",
+        );
       }
       return;
     }
@@ -311,12 +309,7 @@ export default function useTerminalPathSync({
           [activeSessionId]: "active",
         }));
       });
-      logDebug("terminal.cwd.sync.resumed", {
-        sessionId: activeSessionId,
-        reason: "usernameMatched",
-        loginUsername,
-        promptUsername,
-      });
+      logInfo("terminal", "Directory sync resumed");
     }
     const trackedPath = tracked.path;
     const meta = localSessionMeta[activeSessionId];
@@ -364,14 +357,11 @@ export default function useTerminalPathSync({
       return;
     }
     openRemoteDir(effectiveResolvedPath).catch((error) => {
-      logWarn("sftp.terminal.directory.sync.failed", {
-        sessionId: activeSessionId,
-        error: {
-          code: "sftp_terminal_directory_sync_failed",
-          message: "SFTP directory could not follow the terminal",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn(
+        "ui",
+        "Failed to sync file manager with terminal directory",
+        extractErrorMessage(error),
+      );
     });
     scheduleDeferredTask(() => {
       setLastSyncedTerminalPaths((prev) => ({

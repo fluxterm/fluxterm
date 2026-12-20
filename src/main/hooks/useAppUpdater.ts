@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { logInfo, logWarn } from "@/shared/logging";
+import { logDebug, logInfo, logWarn } from "@/shared/logging";
 import {
   checkForAppUpdate,
   downloadAndInstallUpdate,
@@ -122,7 +122,7 @@ export default function useAppUpdater(
       setStatus("idle");
       setIndicator("none");
       setDownloadProgressPercent(null);
-      logInfo("app.update.install.succeeded");
+      logInfo("app", "Update installed");
       try {
         await relaunch();
       } catch (error) {
@@ -131,13 +131,7 @@ export default function useAppUpdater(
           level: "error",
           message: restartFailedMessage ?? message,
         });
-        logWarn("app.update.relaunch.failed", {
-          error: {
-            code: "app_update_relaunch_failed",
-            message: "Application relaunch after update failed",
-            detail: message,
-          },
-        });
+        logWarn("app", "Application relaunch after update failed", message);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -148,13 +142,7 @@ export default function useAppUpdater(
         level: "error",
         message,
       });
-      logWarn("app.update.install.failed", {
-        error: {
-          code: "app_update_install_failed",
-          message: "Application update installation failed",
-          detail: message,
-        },
-      });
+      logWarn("app", "Application update installation failed", message);
     } finally {
       installRunningRef.current = false;
     }
@@ -186,15 +174,13 @@ export default function useAppUpdater(
           });
         }
         scheduleResetFromSuccessState();
-        logInfo("app.update.check.current");
+        logDebug("app", "Application is up to date");
         return;
       }
       setPendingUpdate(result.update);
       setIndicator("success");
       setStatus("update-available");
-      logInfo("app.update.check.available", {
-        version: result.version,
-      });
+      logInfo("app", "Application update available");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setPendingUpdate(null);
@@ -206,13 +192,7 @@ export default function useAppUpdater(
           message: updateCheckFailedMessage,
         });
       }
-      logWarn("app.update.check.failed", {
-        error: {
-          code: "app_update_check_failed",
-          message: "Application update check failed",
-          detail: message,
-        },
-      });
+      logWarn("app", "Application update check failed", message);
     }
   }, [
     clearSuccessStateTimer,

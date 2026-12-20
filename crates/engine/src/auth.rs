@@ -5,9 +5,8 @@ use std::sync::Arc;
 use russh::MethodKind;
 use russh::client::{self, AuthResult};
 use russh::keys::{self, PrivateKeyWithHashAlg};
-use serde_json::json;
 
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::{endpoint, host, log_line};
 
 use crate::error::EngineError;
 use crate::session::ClientHandler;
@@ -50,19 +49,14 @@ pub async fn authenticate(
     session: &mut client::Handle<ClientHandler>,
     profile: &HostProfile,
     purpose: AuthPurpose,
-    operation_id: Option<&str>,
 ) -> Result<(), EngineError> {
-    log_event!(
-        LogLevel::Debug,
-        "ssh.authentication.started",
-        operation_id,
-        json!({
-            "profileId": profile.id,
-            "host": profile.host,
-            "user": profile.username,
-            "authType": format!("{:?}", profile.auth_type),
-            "connectionPurpose": purpose.connection_purpose(),
-        }),
+    log_line!(
+        Debug,
+        "session",
+        "Authenticating to {} (auth={:?}, purpose={})",
+        endpoint(&profile.host, profile.port),
+        profile.auth_type,
+        purpose.connection_purpose()
     );
     let authenticated = match profile.auth_type {
         AuthType::Password => {
@@ -155,23 +149,11 @@ pub async fn authenticate(
     };
 
     if !authenticated.success() {
-        log_event!(
-            LogLevel::Debug,
-            "ssh.authentication.failed",
-            operation_id,
-            json!({
-                "profileId": profile.id,
-                "host": profile.host,
-                "user": profile.username,
-                "authType": format!("{:?}", profile.auth_type),
-                "connectionPurpose": purpose.connection_purpose(),
-                "error": {
-                    "code": "ssh_auth_failed",
-                    "message": "SSH authentication did not complete",
-                    "messageKey": SSH_AUTH_NOT_AUTHENTICATED_KEY,
-                    "detail": Option::<String>::None,
-                }
-            }),
+        log_line!(
+            Debug,
+            "session",
+            "SSH authentication rejected by {}",
+            host(&profile.host)
         );
         return Err(EngineError::localized(
             SSH_AUTH_FAILED_CODE,
@@ -180,17 +162,11 @@ pub async fn authenticate(
         ));
     }
 
-    log_event!(
-        LogLevel::Debug,
-        "ssh.authentication.succeeded",
-        operation_id,
-        json!({
-            "profileId": profile.id,
-            "host": profile.host,
-            "user": profile.username,
-            "authType": format!("{:?}", profile.auth_type),
-            "connectionPurpose": purpose.connection_purpose(),
-        }),
+    log_line!(
+        Debug,
+        "session",
+        "SSH authentication succeeded for {}",
+        host(&profile.host)
     );
     Ok(())
 }

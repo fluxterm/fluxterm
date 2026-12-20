@@ -241,22 +241,15 @@ export default function useAiSettings(): UseAiSettingsResult {
             settings,
           ),
         );
-        logDebug("ai.settings.loaded", {
-          providerCount: settings.providers.length,
-          activeProviderPresent: Boolean(settings.activeProviderId),
-          selectionMaxChars: settings.selectionMaxChars,
-          sessionRecentOutputMaxChars: settings.sessionRecentOutputMaxChars,
-        });
+        logDebug("config", "AI settings loaded");
       })
       .catch((error) => {
         if (!active) return;
-        logWarn("ai.settings.load.failed", {
-          error: {
-            code: "ai_settings_load_failed",
-            message: "AI settings could not be loaded",
-            detail: extractErrorMessage(error),
-          },
-        });
+        logWarn(
+          "config",
+          "AI settings could not be loaded",
+          extractErrorMessage(error),
+        );
       })
       .finally(() => {
         if (!active) return;
@@ -297,17 +290,15 @@ export default function useAiSettings(): UseAiSettingsResult {
           lastLoadedViewRef.current = saved;
           lastSavedConfigRef.current = configStr;
           setSaveState("saved");
-          logDebug("ai.settings.persisted");
+          logDebug("config", "AI settings saved");
         } catch (error) {
           setSaveState("error");
           setSaveError(extractErrorMessage(error));
-          logWarn("ai.settings.save.failed", {
-            error: {
-              code: "ai_settings_save_failed",
-              message: "AI settings could not be saved",
-              detail: extractErrorMessage(error),
-            },
-          });
+          logWarn(
+            "config",
+            "AI settings could not be saved",
+            extractErrorMessage(error),
+          );
           throw error;
         }
       })();
@@ -331,9 +322,7 @@ export default function useAiSettings(): UseAiSettingsResult {
     if (!loadedRef.current) return;
     if (lastLoggedActiveProviderIdRef.current === activeProviderId) return;
     lastLoggedActiveProviderIdRef.current = activeProviderId;
-    logDebug("ai.settings.active.provider.changed", {
-      providerId: activeProviderId,
-    });
+    logDebug("config", "Active AI provider changed");
   }, [activeProviderId]);
 
   function updateProvider(

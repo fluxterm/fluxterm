@@ -30,8 +30,7 @@ use fluxterm_engine::{
     monitor::{SshResourceMonitorRequest, run_ssh_resource_monitor},
     util::now_epoch,
 };
-use fluxterm_logging::{LogLevel, log_event};
-use serde_json::json;
+use fluxterm_logging::log_line;
 use sysinfo::System;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
@@ -53,7 +52,6 @@ pub(crate) struct SshResourceMonitorStartRequest {
     pub(crate) app: AppHandle,
     pub(crate) session_id: String,
     pub(crate) profile: HostProfile,
-    pub(crate) operation_id: String,
     pub(crate) expected_host_key: Option<ExpectedHostKey>,
     pub(crate) jump_spec: JumpHostSpec,
     pub(crate) interval_sec: u64,
@@ -78,14 +76,11 @@ impl ResourceMonitorState {
             .expect("resource monitor lock poisoned")
             .insert(session_id.clone(), ResourceMonitorHandle { stop_tx });
 
-        log_event!(
-            LogLevel::Debug,
-            "resource.monitor.local.started",
-            None,
-            json!({
-                "sessionId": session_id.clone(),
-                "intervalSec": interval_sec,
-            }),
+        log_line!(
+            Debug,
+            "monitor",
+            "Starting local resource monitor (interval={}s)",
+            interval_sec
         );
         tauri::async_runtime::spawn(async move {
             run_local_resource_monitor(app, session_id, interval_sec, stop_rx).await;
@@ -98,7 +93,6 @@ impl ResourceMonitorState {
             app,
             session_id,
             profile,
-            operation_id,
             expected_host_key,
             jump_spec,
             interval_sec,
@@ -110,16 +104,13 @@ impl ResourceMonitorState {
             .lock()
             .expect("resource monitor lock poisoned")
             .insert(session_id.clone(), ResourceMonitorHandle { stop_tx });
-        let profile_id = profile.id.clone();
         let host = profile.host.clone();
-        let user = profile.username.clone();
 
         tauri::async_runtime::spawn(async move {
             let on_event = build_resource_event_bridge(app.clone());
             if let Err(error) = run_ssh_resource_monitor(SshResourceMonitorRequest {
                 session_id: session_id.clone(),
                 profile,
-                operation_id: operation_id.clone(),
                 expected_host_key,
                 jump_spec,
                 interval_sec,
@@ -128,22 +119,12 @@ impl ResourceMonitorState {
             })
             .await
             {
-                log_event!(
-                    LogLevel::Warn,
-                    "resource.monitor.ssh.failed",
-                    Some(&operation_id),
-                    json!({
-                        "sessionId": session_id.clone(),
-                        "profileId": profile_id,
-                        "host": host,
-                        "user": user,
-                        "connectionPurpose": "resourceMonitor",
-                        "error": {
-                            "code": error.code.clone(),
-                            "message": "Resource monitor SSH connection failed",
-                            "detail": error.details.clone().unwrap_or(error.message.clone()),
-                        }
-                    }),
+                log_line!(
+                    Warn,
+                    "monitor",
+                    "Failed to start resource monitor for {}{}",
+                    fluxterm_logging::host(&host),
+                    error.log_cause()
                 );
                 let reason = match error.code.as_str() {
                     "resource_monitor_connect_failed" => {
@@ -168,14 +149,7 @@ impl ResourceMonitorState {
             .remove(session_id);
         if let Some(handle) = handle {
             let _ = handle.stop_tx.send(true);
-            log_event!(
-                LogLevel::Debug,
-                "resource.monitor.stop.succeeded",
-                None,
-                json!({
-                    "sessionId": session_id,
-                }),
-            );
+            log_line!(Debug, "monitor", "Resource monitor stopped");
         }
     }
 }

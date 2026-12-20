@@ -140,21 +140,13 @@ export default function useLayoutState({
       setSlotGroups(normalized.slots);
       setFloatingOrigins(normalized.floating);
       setwidgetSizes(normalized.sizes);
-      logDebug("layout.loaded", {
-        collapsedSections: Object.values(normalized.collapsed).filter(Boolean)
-          .length,
-        slotCount: Object.keys(normalized.slots).length,
-        floatingCount: Object.keys(normalized.floating).length,
-        sizeCount: Object.keys(normalized.sizes).length,
-      });
+      logDebug("ui", "Layout loaded");
     } catch (error) {
-      logWarn("layout.load.failed", {
-        error: {
-          code: "layout_load_failed",
-          message: "Layout configuration could not be loaded",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn(
+        "ui",
+        "Layout configuration could not be loaded",
+        extractErrorMessage(error),
+      );
     } finally {
       layoutLoadedRef.current = true;
     }
@@ -374,15 +366,13 @@ export default function useLayoutState({
         try {
           await saveLayoutConfig(currentLayout);
           lastSavedConfigRef.current = layoutStr;
-          logDebug("layout.persisted");
+          logDebug("ui", "Layout saved");
         } catch (error) {
-          logWarn("layout.save.failed", {
-            error: {
-              code: "layout_save_failed",
-              message: "Layout configuration could not be saved",
-              detail: extractErrorMessage(error),
-            },
-          });
+          logWarn(
+            "ui",
+            "Layout configuration could not be saved",
+            extractErrorMessage(error),
+          );
           throw error;
         }
       })();

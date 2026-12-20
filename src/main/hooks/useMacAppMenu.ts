@@ -397,13 +397,11 @@ export default function useMacAppMenu({
           await previousMenu.close();
         }
       } catch (error) {
-        logWarn("mac.app.menu.apply.failed", {
-          error: {
-            code: "mac_app_menu_apply_failed",
-            message: "macOS application menu could not be applied",
-            detail: extractErrorMessage(error),
-          },
-        });
+        logWarn(
+          "ui",
+          "macOS application menu could not be applied",
+          extractErrorMessage(error),
+        );
       }
     };
 

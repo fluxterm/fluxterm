@@ -18,9 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fluxterm_engine::{Engine, EngineError, SftpEntry};
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::log_line;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_opener::OpenerExt;
@@ -396,15 +395,12 @@ fn ensure_remote_file_cache_cleanup(app: &AppHandle) -> Result<(), EngineError> 
             err.to_string(),
         )
     })?;
-    log_event!(
-        LogLevel::Debug,
-        "remote.edit.cache.cleanup",
-        None,
-        json!({
-            "removedEntries": removed_count,
-            "prunedIndexEntries": pruned_index_entries,
-            "retentionMs": REMOTE_FILE_CACHE_RETENTION_MS,
-        }),
+    log_line!(
+        Debug,
+        "editor",
+        "Cleaned remote edit cache (removed={}, pruned={})",
+        removed_count,
+        pruned_index_entries
     );
     Ok(())
 }
@@ -975,20 +971,7 @@ pub(crate) async fn spawn_remote_edit_monitor(
                             guard.snapshot.last_error_code = Some(error.code.clone());
                             guard.snapshot.last_error = Some(error.message.clone());
                             if is_new_failure {
-                                log_event!(
-                                    LogLevel::Warn,
-                                    "remote.edit.monitor.failed",
-                                    None,
-                                    json!({
-                                        "sessionId": guard.snapshot.session_id,
-                                        "instanceId": guard.snapshot.instance_id,
-                                        "error": {
-                                            "code": error.code,
-                                            "message": "Remote edit monitor failed",
-                                            "detail": error.details,
-                                        },
-                                    }),
-                                );
+                                log_line!(Warn, "editor", "Failed to monitor local changes{}", error.log_cause());
                             }
                             emit_remote_edit_update(&app, &guard.snapshot);
                             continue;
@@ -1011,15 +994,7 @@ pub(crate) async fn spawn_remote_edit_monitor(
                     guard.snapshot.last_error_code = None;
                     guard.snapshot.last_error = None;
                     guard.pending_snapshot = Some(current_snapshot);
-                    log_event!(
-                        LogLevel::Debug,
-                        "remote.edit.local.change.detected",
-                        None,
-                        json!({
-                            "sessionId": guard.snapshot.session_id,
-                            "instanceId": guard.snapshot.instance_id,
-                        }),
-                    );
+                    log_line!(Debug, "editor", "Detected local changes");
                     emit_remote_edit_update(&app, &guard.snapshot);
                 }
                 changed = stop_rx.changed() => {

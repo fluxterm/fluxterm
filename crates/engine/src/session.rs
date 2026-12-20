@@ -21,10 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::{duration, endpoint, log_line};
 use russh::client;
 use russh::keys::{PublicKeyBase64, PublicKeyOrCertificate};
-use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, mpsc};
@@ -41,7 +40,7 @@ use crate::sftp::{
 };
 use crate::ssh_transport::{JumpHostSpec, connect_ssh_client};
 use crate::types::{
-    EngineEvent, EventCallback, HostProfile, SessionState, SftpEntry, SftpProgress,
+    EngineEvent, EventCallback, HostProfile, SessionState, SftpEntry, SftpProgress, SftpProgressOp,
     SftpTransferStatus, SshTunnelKind, SshTunnelRuntime, SshTunnelSpec, SshTunnelStatus,
     TerminalSize,
 };
@@ -79,20 +78,81 @@ fn capture_terminal_sftp_progress(
 
 /// 将传输执行结果与其终态进度合并为命令响应。
 fn resolve_sftp_transfer_response(
+    direction: SftpProgressOp,
+    target_host: &str,
+    elapsed: Duration,
     result: Result<(), EngineError>,
     terminal_progress: &Arc<StdMutex<Option<SftpProgress>>>,
 ) -> Result<SftpProgress, EngineError> {
-    result?;
+    let (operation, preposition) = match direction {
+        SftpProgressOp::Upload => ("Upload", "to"),
+        SftpProgressOp::Download => ("Download", "from"),
+    };
+    let host = fluxterm_logging::host(target_host);
     let progress = terminal_progress
         .lock()
         .expect("sftp terminal progress mutex poisoned")
-        .clone();
-    progress.ok_or_else(|| {
-        EngineError::new(
-            "sftp_terminal_progress_missing",
-            "Transfer completed without terminal progress",
-        )
-    })
+        .take();
+    let failed_stats = progress.as_ref().map(|p| (p.transferred, p.failed_items));
+    let response = result.and_then(|()| {
+        progress.ok_or_else(|| {
+            EngineError::new(
+                "sftp_terminal_progress_missing",
+                "Transfer completed without terminal progress",
+            )
+        })
+    });
+    match (&response, failed_stats) {
+        (Err(error), Some((bytes, failed))) => log_line!(
+            Warn,
+            "sftp",
+            "{operation} {preposition} {host} failed{} (transferred={}, failed={}, duration={})",
+            error.log_cause(),
+            fluxterm_logging::size(bytes),
+            failed,
+            duration(elapsed)
+        ),
+        (Err(error), None) => log_line!(
+            Warn,
+            "sftp",
+            "{operation} {preposition} {host} failed{} (duration={})",
+            error.log_cause(),
+            duration(elapsed)
+        ),
+        (Ok(task), _) => match task.status {
+            SftpTransferStatus::PartialSuccess => log_line!(
+                Warn,
+                "sftp",
+                "{operation} {preposition} {host} partially completed (completed={}, failed={}, duration={})",
+                task.completed_items,
+                task.failed_items,
+                duration(elapsed)
+            ),
+            SftpTransferStatus::Cancelled => log_line!(
+                Info,
+                "sftp",
+                "{operation} {preposition} {host} cancelled (transferred={}, duration={})",
+                fluxterm_logging::size(task.transferred),
+                duration(elapsed)
+            ),
+            SftpTransferStatus::Success => log_line!(
+                Info,
+                "sftp",
+                "{operation} completed {preposition} {host} (size={}, duration={})",
+                fluxterm_logging::size(task.transferred),
+                duration(elapsed)
+            ),
+            SftpTransferStatus::Failed | SftpTransferStatus::Running => log_line!(
+                Warn,
+                "sftp",
+                "{operation} {preposition} {host} failed (completed={}, failed={}, duration={})",
+                task.completed_items,
+                task.failed_items,
+                duration(elapsed)
+            ),
+        },
+    }
+    response
 }
 
 /// 将 SSH 通道累计的字节解码并发送为单个终端输出批次。
@@ -402,19 +462,12 @@ async fn open_local_or_dynamic_tunnel(
     on_event: EventCallback,
 ) -> Result<TunnelHandle, EngineError> {
     let tunnel_id = Uuid::new_v4().to_string();
-    log_event!(
-        LogLevel::Debug,
-        "ssh.tunnel.open.started",
-        None,
-        json!({
-            "sessionId": session_id.clone(),
-            "tunnelId": tunnel_id.clone(),
-            "kind": format!("{:?}", spec.kind),
-            "bindHost": spec.bind_host.clone(),
-            "bindPort": spec.bind_port,
-            "targetHost": spec.target_host.clone(),
-            "targetPort": spec.target_port,
-        }),
+    log_line!(
+        Debug,
+        "tunnel",
+        "Opening {:?} tunnel on {}",
+        spec.kind,
+        endpoint(&spec.bind_host, spec.bind_port)
     );
     let runtime = Arc::new(Mutex::new(build_tunnel_runtime(
         &session_id,
@@ -426,18 +479,12 @@ async fn open_local_or_dynamic_tunnel(
     let listener = TcpListener::bind(format!("{}:{}", spec.bind_host, spec.bind_port))
         .await
         .map_err(|err| {
-            log_event!(
-                LogLevel::Warn,
-                "ssh.tunnel.open.failed",
-                None,
-                json!({
-                    "tunnelId": tunnel_id.clone(),
-                    "error": {
-                        "code": "ssh_tunnel_bind_failed",
-                        "message": "Tunnel port listen failed",
-                        "detail": err.to_string(),
-                    }
-                }),
+            log_line!(
+                Warn,
+                "tunnel",
+                "Failed to open tunnel on {}{}",
+                endpoint(&spec.bind_host, spec.bind_port),
+                fluxterm_logging::cause(&err.to_string())
             );
             EngineError::with_detail(
                 "ssh_tunnel_bind_failed",
@@ -452,6 +499,13 @@ async fn open_local_or_dynamic_tunnel(
             .map(|addr| addr.port())
             .unwrap_or(spec.bind_port);
         guard.status = SshTunnelStatus::Running;
+        log_line!(
+            Info,
+            "tunnel",
+            "{:?} tunnel listening on {}",
+            guard.kind,
+            endpoint(&guard.bind_host, guard.bind_port)
+        );
         emit_tunnel_update(&on_event, &guard.clone());
     }
 
@@ -537,13 +591,11 @@ async fn open_local_or_dynamic_tunnel(
         let mut g = runtime_clone.lock().await;
         g.status = SshTunnelStatus::Stopped;
         g.active_connections = 0;
-        log_event!(
-            LogLevel::Info,
-            "ssh.tunnel.close.succeeded",
-            None,
-            json!({
-                "tunnelId": g.tunnel_id.clone(),
-            }),
+        log_line!(
+            Info,
+            "tunnel",
+            "Tunnel closed on {}",
+            endpoint(&g.bind_host, g.bind_port)
         );
         emit_tunnel_update(&on_event, &g.clone());
     });
@@ -564,19 +616,12 @@ async fn open_remote_tunnel(
     on_event: EventCallback,
 ) -> Result<TunnelHandle, EngineError> {
     let tunnel_id = Uuid::new_v4().to_string();
-    log_event!(
-        LogLevel::Debug,
-        "ssh.tunnel.open.started",
-        None,
-        json!({
-            "sessionId": session_id.clone(),
-            "tunnelId": tunnel_id.clone(),
-            "kind": format!("{:?}", spec.kind),
-            "bindHost": spec.bind_host.clone(),
-            "bindPort": spec.bind_port,
-            "targetHost": spec.target_host.clone(),
-            "targetPort": spec.target_port,
-        }),
+    log_line!(
+        Debug,
+        "tunnel",
+        "Opening {:?} tunnel on {}",
+        spec.kind,
+        endpoint(&spec.bind_host, spec.bind_port)
     );
     let runtime = Arc::new(Mutex::new(build_tunnel_runtime(
         &session_id,
@@ -591,18 +636,12 @@ async fn open_remote_tunnel(
         .tcpip_forward(spec.bind_host.clone(), spec.bind_port as u32)
         .await
         .map_err(|err| {
-            log_event!(
-                LogLevel::Warn,
-                "ssh.tunnel.open.failed",
-                None,
-                json!({
-                    "tunnelId": tunnel_id.clone(),
-                    "error": {
-                        "code": "ssh_tunnel_open_failed",
-                        "message": "Failed to create remote forwarding",
-                        "detail": err.to_string(),
-                    }
-                }),
+            log_line!(
+                Warn,
+                "tunnel",
+                "Failed to open tunnel on {}{}",
+                endpoint(&spec.bind_host, spec.bind_port),
+                fluxterm_logging::cause(&err.to_string())
             );
             EngineError::with_detail(
                 SSH_TUNNEL_OPEN_FAILED_CODE,
@@ -627,6 +666,13 @@ async fn open_remote_tunnel(
         let mut guard = runtime.lock().await;
         guard.bind_port = bind_port;
         guard.status = SshTunnelStatus::Running;
+        log_line!(
+            Info,
+            "tunnel",
+            "{:?} tunnel listening on {}",
+            guard.kind,
+            endpoint(&guard.bind_host, guard.bind_port)
+        );
         emit_tunnel_update(&on_event, &guard.clone());
     }
 
@@ -660,13 +706,11 @@ async fn open_remote_tunnel(
         .await;
         let mut g = runtime_clone.lock().await;
         g.status = SshTunnelStatus::Stopped;
-        log_event!(
-            LogLevel::Info,
-            "ssh.tunnel.close.succeeded",
-            None,
-            json!({
-                "tunnelId": g.tunnel_id.clone(),
-            }),
+        log_line!(
+            Info,
+            "tunnel",
+            "Tunnel closed on {}",
+            endpoint(&g.bind_host, g.bind_port)
         );
         emit_tunnel_update(&on_event, &g.clone());
     });
@@ -699,17 +743,36 @@ async fn close_all_tunnels(tunnel_handles: &Arc<Mutex<HashMap<String, TunnelHand
     }
 }
 
-/// 判断服务端消息是否表示交互式 shell 已经结束。
-fn terminal_channel_ended(message: Option<&russh::ChannelMsg>) -> bool {
-    matches!(
-        message,
-        None | Some(
-            russh::ChannelMsg::ExitStatus { .. }
-                | russh::ChannelMsg::ExitSignal { .. }
-                | russh::ChannelMsg::Eof
-                | russh::ChannelMsg::Close
-        )
-    )
+/// 未收到明确结束信号时省略原因，避免把收尾动作解释为断开原因。
+fn log_ssh_disconnect(host: &str, port: u16, reason: &'static str, elapsed: Duration) {
+    let address = endpoint(host, port);
+    if reason.is_empty() {
+        log_line!(
+            Info,
+            "session",
+            "SSH disconnected from {address} (duration={})",
+            duration(elapsed)
+        );
+    } else {
+        log_line!(
+            Info,
+            "session",
+            "SSH disconnected from {address} (reason={reason}, duration={})",
+            duration(elapsed)
+        );
+    }
+}
+
+/// 非终态返回 None。通道消失时只确认会话结束，不推断网络或远端故障。
+fn terminal_exit_reason(message: Option<&russh::ChannelMsg>) -> Option<&'static str> {
+    match message {
+        Some(russh::ChannelMsg::ExitStatus { .. }) => Some("Remote shell exited"),
+        Some(russh::ChannelMsg::ExitSignal { .. }) => Some("Remote shell terminated by signal"),
+        Some(russh::ChannelMsg::Eof) => Some("Channel EOF"),
+        Some(russh::ChannelMsg::Close) => Some("Channel closed"),
+        None => Some(""),
+        _ => None,
+    }
 }
 
 async fn socks5_connect_handshake(
@@ -843,7 +906,6 @@ pub(crate) struct SessionLoopRequest {
     pub(crate) profile: HostProfile,
     pub(crate) expected_host_key: Option<ExpectedHostKey>,
     pub(crate) jump_spec: JumpHostSpec,
-    pub(crate) operation_id: String,
     pub(crate) size: TerminalSize,
     pub(crate) rx: mpsc::UnboundedReceiver<SessionCommand>,
     pub(crate) on_event: EventCallback,
@@ -856,7 +918,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
         profile,
         expected_host_key,
         jump_spec,
-        operation_id,
         size,
         mut rx,
         on_event,
@@ -884,7 +945,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                 session_id: session_id.clone(),
                 on_event: Some(Arc::clone(&on_event)),
             },
-            Some(&operation_id),
         ),
     )
     .await
@@ -908,13 +968,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     })?;
     let mut session = connection.handle;
 
-    authenticate(
-        &mut session,
-        &profile,
-        AuthPurpose::Session,
-        Some(operation_id.as_str()),
-    )
-    .await?;
+    authenticate(&mut session, &profile, AuthPurpose::Session).await?;
 
     let mut channel = session.channel_open_session().await.map_err(|err| {
         EngineError::with_detail(
@@ -948,22 +1002,14 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     // 只有在 PTY 和交互 shell 都就绪后，前端才应把会话视为真正可用。
     // 这样 files 面板首轮触发的 SFTP 初始化不会抢在首屏横幅/提示符输出之前，
     // 避免首个 SSH 会话在冷启动阶段出现“横幅缺失 + SFTP checking 卡住”的竞态。
-    let connect_duration_ms =
-        u64::try_from(connect_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    log_event!(
-        LogLevel::Info,
-        "ssh.session.connect.succeeded",
-        Some(operation_id.as_str()),
-        json!({
-            "sessionId": &session_id,
-            "profileId": &profile.id,
-            "host": &profile.host,
-            "user": &profile.username,
-            "port": profile.port,
-            "authType": format!("{:?}", profile.auth_type),
-            "connectionPurpose": "session",
-            "durationMs": connect_duration_ms,
-        }),
+    let connected_at = Instant::now();
+    log_line!(
+        Info,
+        "session",
+        "SSH connected to {} (auth={:?}, duration={})",
+        endpoint(&profile.host, profile.port),
+        profile.auth_type,
+        duration(connected_at.duration_since(connect_started_at))
     );
     on_event(EngineEvent::SessionStatus {
         session_id: session_id.clone(),
@@ -972,7 +1018,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     });
     let session = Arc::new(Mutex::new(session));
 
-    let mut running = true;
     // 传输任务使用 transfer_id 作为取消粒度；主循环只负责分发命令和置位取消标记，
     // 真正的读写执行发生在独立任务中，避免大文件传输期间无法响应取消请求。
     let transfer_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
@@ -984,7 +1029,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     terminal_output_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     terminal_output_interval.tick().await;
 
-    while running {
+    let exit_reason = loop {
         tokio::select! {
             Some(cmd) = rx.recv() => {
                 match cmd {
@@ -1036,6 +1081,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
                             let guard = session_handle.lock().await;
+                            let started = Instant::now();
                             let result = sftp_upload(
                                 &guard,
                                 SftpConnectionIdentity {
@@ -1052,6 +1098,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             .await;
                             transfer_cancellations.lock().await.remove(&transfer_id);
                             let _ = respond_to.send(resolve_sftp_transfer_response(
+                                SftpProgressOp::Upload, &target_host, started.elapsed(),
                                 result,
                                 &terminal_progress,
                             ));
@@ -1071,6 +1118,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
                             let guard = session_handle.lock().await;
+                            let started = Instant::now();
                             let result = sftp_upload_paths(
                                 &guard,
                                 SftpConnectionIdentity {
@@ -1087,6 +1135,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             .await;
                             transfer_cancellations.lock().await.remove(&transfer_id);
                             let _ = respond_to.send(resolve_sftp_transfer_response(
+                                SftpProgressOp::Upload, &target_host, started.elapsed(),
                                 result,
                                 &terminal_progress,
                             ));
@@ -1106,6 +1155,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
                             let guard = session_handle.lock().await;
+                            let started = Instant::now();
                             let result = sftp_download(
                                 &guard,
                                 SftpConnectionIdentity {
@@ -1122,6 +1172,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             .await;
                             transfer_cancellations.lock().await.remove(&transfer_id);
                             let _ = respond_to.send(resolve_sftp_transfer_response(
+                                SftpProgressOp::Download, &target_host, started.elapsed(),
                                 result,
                                 &terminal_progress,
                             ));
@@ -1141,6 +1192,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
                             let guard = session_handle.lock().await;
+                            let started = Instant::now();
                             let result = sftp_download_dir(
                                 &guard,
                                 SftpConnectionIdentity {
@@ -1157,6 +1209,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             .await;
                             transfer_cancellations.lock().await.remove(&transfer_id);
                             let _ = respond_to.send(resolve_sftp_transfer_response(
+                                SftpProgressOp::Download, &target_host, started.elapsed(),
                                 result,
                                 &terminal_progress,
                             ));
@@ -1251,24 +1304,16 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let _ = respond_to.send(Ok(()));
                     }
                     SessionCommand::Disconnect => {
-                        running = false;
+                        break "Disconnect requested";
                     }
                 }
             }
             result = channel.wait(), if terminal_output.len() < TERMINAL_OUTPUT_BATCH_BYTES => {
-                if terminal_channel_ended(result.as_ref()) {
-                    running = false;
-                } else {
-                    match result {
-                    Some(russh::ChannelMsg::Data { data }) => {
-                        terminal_output.extend_from_slice(data.as_ref());
-                    }
-                    Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
-                        terminal_output.extend_from_slice(data.as_ref());
-                    }
-                    Some(_) => {}
-                    None => unreachable!("Terminal termination was handled by an earlier branch"),
-                    }
+                if let Some(reason) = terminal_exit_reason(result.as_ref()) {
+                    break reason;
+                }
+                if let Some(russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. }) = result {
+                    terminal_output.extend_from_slice(data.as_ref());
                 }
             }
             _ = terminal_output_interval.tick(), if !terminal_output.is_empty() => {
@@ -1280,7 +1325,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                 );
             }
         }
-    }
+    };
+    let session_duration = connected_at.elapsed();
     emit_terminal_output_batch(&on_event, &session_id, &mut terminal_output, true);
     close_all_tunnels(&tunnel_handles).await;
     let _ = channel.eof().await;
@@ -1301,17 +1347,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     on_event(EngineEvent::TerminalExit {
         session_id: session_id.clone(),
     });
-    log_event!(
-        LogLevel::Info,
-        "ssh.session.disconnected",
-        Some(operation_id.as_str()),
-        json!({
-            "sessionId": &session_id,
-            "reason": "sessionEnded",
-            "durationMs": u64::try_from(connect_started_at.elapsed().as_millis())
-                .unwrap_or(u64::MAX),
-        }),
-    );
+    log_ssh_disconnect(&profile.host, profile.port, exit_reason, session_duration);
     on_event(EngineEvent::SessionStatus {
         session_id,
         state: SessionState::Disconnected,
@@ -1322,9 +1358,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ClientHandler, ExpectedHostKey, TunnelHandle, close_tunnel, terminal_channel_ended,
-    };
+    use super::{ClientHandler, ExpectedHostKey, TunnelHandle, close_tunnel, terminal_exit_reason};
     use crate::error::EngineError;
     use crate::types::{SshTunnelKind, SshTunnelRuntime, SshTunnelStatus};
     use russh::client::Handler;
@@ -1337,23 +1371,146 @@ mod tests {
 
     #[test]
     fn terminal_exit_messages_end_the_session() {
-        assert!(terminal_channel_ended(None));
-        assert!(terminal_channel_ended(Some(
-            &russh::ChannelMsg::ExitStatus { exit_status: 0 }
-        )));
-        assert!(terminal_channel_ended(Some(
-            &russh::ChannelMsg::ExitSignal {
+        use russh::ChannelMsg;
+        assert_eq!(terminal_exit_reason(None), Some(""));
+        assert_eq!(
+            terminal_exit_reason(Some(&ChannelMsg::ExitStatus { exit_status: 0 })),
+            Some("Remote shell exited")
+        );
+        assert_eq!(
+            terminal_exit_reason(Some(&ChannelMsg::ExitSignal {
                 signal_name: russh::Sig::TERM,
                 core_dumped: false,
-                error_message: String::new(),
+                error_message: "private data".into(),
                 lang_tag: String::new(),
+            })),
+            Some("Remote shell terminated by signal")
+        );
+        assert_eq!(
+            terminal_exit_reason(Some(&ChannelMsg::Eof)),
+            Some("Channel EOF")
+        );
+        assert_eq!(
+            terminal_exit_reason(Some(&ChannelMsg::Close)),
+            Some("Channel closed")
+        );
+        assert_eq!(
+            terminal_exit_reason(Some(&ChannelMsg::Data {
+                data: vec![1_u8].into()
+            })),
+            None
+        );
+    }
+
+    /// 验证传输方向、主机和 SSH 断开原因在最终日志中的展示。
+    #[test]
+    fn session_and_transfer_logs_follow_terminal_status() {
+        use crate::types::{SftpProgress, SftpProgressOp, SftpTransferKind, SftpTransferStatus};
+        use fluxterm_logging::log::{self, Level};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        // 仅捕获本测试线程的输出，其他并发测试不参与断言。
+        struct Capture;
+        thread_local! {
+            static LINES: std::cell::RefCell<Vec<(Level, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
             }
-        )));
-        assert!(terminal_channel_ended(Some(&russh::ChannelMsg::Eof)));
-        assert!(terminal_channel_ended(Some(&russh::ChannelMsg::Close)));
-        assert!(!terminal_channel_ended(Some(&russh::ChannelMsg::Data {
-            data: vec![1_u8].into(),
-        })));
+            fn log(&self, record: &log::Record<'_>) {
+                LINES.with_borrow_mut(|lines| {
+                    lines.push((record.level(), record.args().to_string()))
+                });
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).unwrap();
+        let previous = log::max_level();
+        log::set_max_level(log::LevelFilter::Info);
+        for (op, status) in [
+            (SftpProgressOp::Upload, SftpTransferStatus::Success),
+            (SftpProgressOp::Download, SftpTransferStatus::Success),
+            (SftpProgressOp::Upload, SftpTransferStatus::PartialSuccess),
+            (SftpProgressOp::Upload, SftpTransferStatus::Cancelled),
+        ] {
+            let task = SftpProgress {
+                session_id: "private".into(),
+                transfer_id: "private".into(),
+                op,
+                kind: SftpTransferKind::Batch,
+                path: "/private".into(),
+                display_name: "private".into(),
+                item_label: String::new(),
+                target_name: None,
+                current_item_name: None,
+                transferred: 1024,
+                total: None,
+                completed_items: 18,
+                total_items: None,
+                status,
+                failed_items: 2,
+            };
+            super::resolve_sftp_transfer_response(
+                op,
+                "192.0.2.1",
+                Duration::from_secs(1),
+                Ok(()),
+                &Arc::new(Mutex::new(Some(task))),
+            )
+            .unwrap();
+        }
+        let failure = EngineError::with_detail(
+            "sftp_download_failed",
+            "Download failed",
+            "Permission denied: /private",
+        );
+        super::resolve_sftp_transfer_response(
+            SftpProgressOp::Download,
+            "192.0.2.2",
+            Duration::from_secs(1),
+            Err(failure),
+            &Arc::new(Mutex::new(None)),
+        )
+        .unwrap_err();
+        super::log_ssh_disconnect(
+            "192.0.2.1",
+            22,
+            terminal_exit_reason(Some(&russh::ChannelMsg::Eof)).unwrap(),
+            Duration::from_millis(4180),
+        );
+        super::log_ssh_disconnect("192.0.2.1", 22, "", Duration::from_secs(2));
+        log::set_max_level(previous);
+        let lines = LINES.take();
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    Level::Info,
+                    "[sftp] Upload completed to 192.0.2.1 (size=1KiB, duration=1s)".into()
+                ),
+                (
+                    Level::Info,
+                    "[sftp] Download completed from 192.0.2.1 (size=1KiB, duration=1s)".into()
+                ),
+                (
+                    Level::Warn,
+                    "[sftp] Upload to 192.0.2.1 partially completed (completed=18, failed=2, duration=1s)"
+                        .into()
+                ),
+                (
+                    Level::Info,
+                    "[sftp] Upload to 192.0.2.1 cancelled (transferred=1KiB, duration=1s)".into()
+                ),
+                (
+                    Level::Warn,
+                    "[sftp] Download from 192.0.2.2 failed: Permission denied (duration=1s)".into()
+                ),
+                (Level::Info, "[session] SSH disconnected from 192.0.2.1:22 (reason=Channel EOF, duration=4.18s)".into()),
+                (Level::Info, "[session] SSH disconnected from 192.0.2.1:22 (duration=2s)".into()),
+            ]
+        );
     }
 
     #[tokio::test]

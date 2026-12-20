@@ -7,7 +7,6 @@ import {
   openProxy,
 } from "@/features/proxy/core/commands";
 import { registerProxyListeners } from "@/features/proxy/core/listeners";
-import { createOperationId } from "@/shared/logging";
 import { scheduleDeferredTask } from "@/hooks/useDeferredEffect";
 
 type ProxyTimelineEvent = {
@@ -128,9 +127,8 @@ export default function useProxyState() {
 
   const create = useCallback(
     async (spec: ProxySpec) => {
-      const operationId = createOperationId();
       try {
-        await openProxy(spec, operationId);
+        await openProxy(spec);
         pushTimeline({
           level: "info",
           event: "proxy.create.succeeded",
@@ -151,9 +149,8 @@ export default function useProxyState() {
 
   const close = useCallback(
     async (proxyId: string) => {
-      const operationId = createOperationId();
       try {
-        await closeProxy(proxyId, operationId);
+        await closeProxy(proxyId);
         pushTimeline({
           level: "info",
           event: "proxy.close.succeeded",
@@ -175,9 +172,8 @@ export default function useProxyState() {
   );
 
   const closeAll = useCallback(async () => {
-    const operationId = createOperationId();
     try {
-      await closeAllProxies(operationId);
+      await closeAllProxies();
       pushTimeline({
         level: "info",
         event: "proxy.close.all.succeeded",

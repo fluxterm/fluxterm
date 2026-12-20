@@ -1542,18 +1542,11 @@ export default function useTerminalRuntime({
     });
   }
 
-  function disablePromptParsing(
-    sessionId: string,
-    _sample: string,
-    reason: "unsupported-shell-prompt",
-  ) {
+  function disablePromptParsing(sessionId: string) {
     if (disabledPromptParsingRef.current[sessionId]) return;
     disabledPromptParsingRef.current[sessionId] = true;
     handlersRef.current.onPathSyncSupportChange?.(sessionId, "unsupported");
-    logWarn("terminal.cwd.sync.unsupported", {
-      sessionId,
-      reason,
-    });
+    logWarn("terminal", "Directory sync unavailable: Unsupported shell prompt");
   }
 
   function publishWorkingDirectoryFromOsc7(sessionId: string, data: string) {
@@ -1628,7 +1621,7 @@ export default function useTerminalRuntime({
         return;
       }
       if (!hasOsc7Support && looksLikeUnsupportedPrompt(line)) {
-        disablePromptParsing(sessionId, line, "unsupported-shell-prompt");
+        disablePromptParsing(sessionId);
       }
     });
 
@@ -1665,7 +1658,7 @@ export default function useTerminalRuntime({
       return;
     }
     if (!hasOsc7Support && looksLikeUnsupportedPrompt(state.carry)) {
-      disablePromptParsing(sessionId, state.carry, "unsupported-shell-prompt");
+      disablePromptParsing(sessionId);
     }
   }
 
@@ -2265,15 +2258,11 @@ export default function useTerminalRuntime({
           const text = term.getSelection();
           if (!text) return;
           writeText(text).catch((error) => {
-            logWarn("terminal.selection.auto.copy.failed", {
-              sessionId,
-              textLength: text.length,
-              error: {
-                code: "terminal_selection_auto_copy_failed",
-                message: "Terminal selection could not be copied",
-                detail: extractErrorMessage(error),
-              },
-            });
+            logWarn(
+              "terminal",
+              "Terminal selection could not be copied",
+              extractErrorMessage(error),
+            );
           });
         }, SELECTION_AUTO_COPY_DEBOUNCE_MS);
       }),
@@ -2638,15 +2627,11 @@ export default function useTerminalRuntime({
       await writeText(text);
       return true;
     } catch (error) {
-      logWarn("terminal.focused.line.copy.failed", {
-        sessionId,
-        textLength: text.length,
-        error: {
-          code: "terminal_line_copy_failed",
-          message: "Terminal line could not be copied",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn(
+        "terminal",
+        "Terminal line could not be copied",
+        extractErrorMessage(error),
+      );
       return false;
     }
   }
@@ -2804,15 +2789,7 @@ export default function useTerminalRuntime({
     if (!bundle || !sessionId || !value) return false;
 
     if (!bundle.searchAddon) {
-      logWarn("terminal.search.unavailable", {
-        sessionId,
-        direction,
-        keywordLength: value.length,
-        error: {
-          code: "terminal_search_unavailable",
-          message: "Terminal search is unavailable",
-        },
-      });
+      logWarn("terminal", "Terminal search is unavailable");
       return false;
     }
 
@@ -2821,16 +2798,7 @@ export default function useTerminalRuntime({
         ? bundle.searchAddon.findNext(value, options)
         : bundle.searchAddon.findPrevious(value, options);
     } catch (error) {
-      logWarn("terminal.search.failed", {
-        sessionId,
-        direction,
-        keywordLength: value.length,
-        error: {
-          code: "terminal_search_failed",
-          message: "Terminal search failed",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn("terminal", "Terminal search failed", extractErrorMessage(error));
       return false;
     }
   }

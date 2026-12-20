@@ -4,9 +4,8 @@ const REMOTE_EDIT_NOT_FOUND_CODE: &str = "remote_edit_not_found";
 use std::time::Instant;
 
 use fluxterm_engine::SftpEntry;
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::{duration, log_line};
 use serde::Deserialize;
-use serde_json::json;
 use tauri::{AppHandle, State};
 
 use crate::remote_edit::{
@@ -24,7 +23,6 @@ pub struct RemoteEditOpenRequest {
     target: RemoteEditTarget,
     entry: SftpEntry,
     default_editor_path: Option<String>,
-    operation_id: String,
 }
 
 #[tauri::command]
@@ -40,7 +38,6 @@ pub async fn remote_edit_open(
         target,
         entry,
         default_editor_path,
-        operation_id,
     } = request;
     let started_at = Instant::now();
     let engine = std::sync::Arc::clone(&state.engine);
@@ -71,19 +68,12 @@ pub async fn remote_edit_open(
     let (snapshot, instance) = match prepared {
         Ok(value) => value,
         Err(error) => {
-            log_event!(
-                LogLevel::Warn,
-                "remote.edit.open.failed",
-                Some(operation_id.as_str()),
-                json!({
-                    "sessionId": session_id,
-                    "durationMs": started_at.elapsed().as_millis() as u64,
-                    "error": {
-                        "code": &error.code,
-                        "message": "Remote edit session could not be opened",
-                        "detail": &error.details,
-                    },
-                }),
+            log_line!(
+                Warn,
+                "editor",
+                "Failed to open remote file{} (duration={})",
+                error.log_cause(),
+                duration(started_at.elapsed())
             );
             return Err(error);
         }
@@ -93,16 +83,12 @@ pub async fn remote_edit_open(
         emit_remote_edit_update(&app, &snapshot);
         spawn_remote_edit_monitor(app.clone(), instance).await;
     }
-    log_event!(
-        LogLevel::Info,
-        "remote.edit.open.succeeded",
-        Some(operation_id.as_str()),
-        json!({
-            "sessionId": snapshot.session_id,
-            "instanceId": snapshot.instance_id,
-            "trackChanges": snapshot.track_changes,
-            "durationMs": started_at.elapsed().as_millis() as u64,
-        }),
+    log_line!(
+        Info,
+        "editor",
+        "Remote file opened (tracking={}, duration={})",
+        snapshot.track_changes,
+        duration(started_at.elapsed())
     );
     Ok(snapshot)
 }
@@ -122,7 +108,6 @@ pub async fn remote_edit_confirm_upload(
     state: State<'_, EngineState>,
     remote_edit_state: State<'_, RemoteEditState>,
     instance_id: String,
-    operation_id: String,
 ) -> Result<RemoteEditSnapshot, fluxterm_engine::EngineError> {
     let started_at = Instant::now();
     let Some(instance) = remote_edit_state.get(&instance_id).await else {
@@ -198,16 +183,11 @@ pub async fn remote_edit_confirm_upload(
                 guard.snapshot.last_error_code = None;
                 guard.snapshot.last_error = None;
                 persist_remote_edit_instance(&app, &guard)?;
-                log_event!(
-                    LogLevel::Info,
-                    "remote.edit.upload.succeeded",
-                    Some(operation_id.as_str()),
-                    json!({
-                        "sessionId": guard.snapshot.session_id,
-                        "instanceId": guard.snapshot.instance_id,
-                        "bytes": guard.snapshot.remote_size,
-                        "durationMs": started_at.elapsed().as_millis() as u64,
-                    }),
+                log_line!(
+                    Info,
+                    "editor",
+                    "Remote edit synchronized (duration={})",
+                    duration(started_at.elapsed())
                 );
                 emit_remote_edit_update(&app, &guard.snapshot);
                 guard.snapshot.clone()
@@ -225,20 +205,12 @@ pub async fn remote_edit_confirm_upload(
                 guard.snapshot.last_error_code = Some(error.code.clone());
                 guard.snapshot.last_error = Some(error.message.clone());
                 guard.pending_snapshot = None;
-                log_event!(
-                    LogLevel::Warn,
-                    "remote.edit.upload.failed",
-                    Some(operation_id.as_str()),
-                    json!({
-                        "sessionId": guard.snapshot.session_id,
-                        "instanceId": guard.snapshot.instance_id,
-                        "durationMs": started_at.elapsed().as_millis() as u64,
-                        "error": {
-                            "code": error.code,
-                            "message": "Remote edit changes could not be uploaded",
-                            "detail": error.details,
-                        },
-                    }),
+                log_line!(
+                    Warn,
+                    "editor",
+                    "Remote edit sync failed{} (duration={})",
+                    error.log_cause(),
+                    duration(started_at.elapsed())
                 );
                 emit_remote_edit_update(&app, &guard.snapshot);
                 guard.snapshot.clone()
@@ -254,7 +226,6 @@ pub async fn remote_edit_dismiss_pending(
     app: AppHandle,
     remote_edit_state: State<'_, RemoteEditState>,
     instance_id: String,
-    operation_id: String,
 ) -> Result<RemoteEditSnapshot, fluxterm_engine::EngineError> {
     let Some(instance) = remote_edit_state.get(&instance_id).await else {
         return Err(fluxterm_engine::EngineError::new(
@@ -279,15 +250,7 @@ pub async fn remote_edit_dismiss_pending(
         if !matches!(guard.snapshot.status, RemoteEditStatus::SyncFailed) {
             guard.snapshot.last_error_code = None;
         }
-        log_event!(
-            LogLevel::Info,
-            "remote.edit.upload.cancelled",
-            Some(operation_id.as_str()),
-            json!({
-                "sessionId": guard.snapshot.session_id,
-                "instanceId": guard.snapshot.instance_id,
-            }),
-        );
+        log_line!(Info, "editor", "Upload of remote changes cancelled");
         emit_remote_edit_update(&app, &guard.snapshot);
         guard.snapshot.clone()
     };

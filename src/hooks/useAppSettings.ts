@@ -296,19 +296,13 @@ export default function useAppSettings({
       if (normalizedThemeId && themeIds.includes(normalizedThemeId)) {
         setThemeId(normalizedThemeId);
       }
-      logDebug("settings.loaded", {
-        keyCount: Object.keys(parsed ?? {}).length,
-        hasShellId: typeof parsed?.shellId === "string",
-        hasBackgroundMedia: typeof parsed?.backgroundImageAsset === "string",
-      });
+      logDebug("config", "Application settings loaded");
     } catch (error) {
-      logWarn("settings.load.failed", {
-        error: {
-          code: "settings_load_failed",
-          message: "Application settings could not be loaded",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn(
+        "config",
+        "Application settings could not be loaded",
+        extractErrorMessage(error),
+      );
     }
   }, [themeIds]);
 
@@ -325,12 +319,7 @@ export default function useAppSettings({
         !!preferred && shells.some((shell) => shell.id === preferred);
       const selected = (preferredAvailable ? preferred : fallbackId) ?? null;
 
-      logDebug("settings.shell.refreshed", {
-        savedShellId: preferred ?? null,
-        availableShellCount: shells.length,
-        selectedShellId: selected,
-        fallbackUsed: !!preferred && !preferredAvailable,
-      });
+      logDebug("config", "Available shells refreshed");
 
       return selected;
     });
@@ -365,12 +354,7 @@ export default function useAppSettings({
         if (!active) return;
         setAvailableShells([]);
         setShellId(null);
-        logWarn("settings.shell.initialize.failed", {
-          error: {
-            code: "shell_initialization_failed",
-            message: "Local shell settings could not be initialized",
-          },
-        });
+        logWarn("config", "Local shell settings could not be initialized");
       } finally {
         if (active) {
           loadedRef.current = true;
@@ -430,17 +414,15 @@ export default function useAppSettings({
           await saveSettings(currentSettings);
           lastSavedConfigRef.current = settingsStr;
           setSaveState("saved");
-          logDebug("settings.persisted");
+          logDebug("config", "Application settings saved");
         } catch (error) {
           setSaveState("error");
           setSaveError(extractErrorMessage(error));
-          logWarn("settings.save.failed", {
-            error: {
-              code: "settings_save_failed",
-              message: "Application settings could not be saved",
-              detail: extractErrorMessage(error),
-            },
-          });
+          logWarn(
+            "config",
+            "Application settings could not be saved",
+            extractErrorMessage(error),
+          );
           throw error;
         }
       })();
@@ -475,13 +457,11 @@ export default function useAppSettings({
   useEffect(() => {
     if (!settingsLoaded) return;
     void setBootstrapLocale(locale).catch((error) => {
-      logWarn("bootstrap.locale.save.failed", {
-        error: {
-          code: "bootstrap_locale_save_failed",
-          message: "Bootstrap locale could not be saved",
-          detail: extractErrorMessage(error),
-        },
-      });
+      logWarn(
+        "config",
+        "Bootstrap locale could not be saved",
+        extractErrorMessage(error),
+      );
     });
   }, [locale, settingsLoaded]);
 

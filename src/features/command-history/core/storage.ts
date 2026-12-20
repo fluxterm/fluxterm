@@ -93,13 +93,11 @@ export async function loadCommandHistoryStore() {
     }
     return normalizeCommandHistoryStore(JSON.parse(raw));
   } catch (error) {
-    logWarn("history.load.failed", {
-      error: {
-        code: "command_history_load_failed",
-        message: "Command history could not be loaded",
-        detail: extractErrorMessage(error),
-      },
-    });
+    logWarn(
+      "terminal",
+      "Command history could not be loaded",
+      extractErrorMessage(error),
+    );
     return {
       version: STORE_VERSION,
       buckets: {},
@@ -112,12 +110,10 @@ export async function saveCommandHistoryStore(store: CommandHistoryStore) {
   try {
     await writeConfigDocument("commandHistory", JSON.stringify(store, null, 2));
   } catch (error) {
-    logWarn("history.save.failed", {
-      error: {
-        code: "command_history_save_failed",
-        message: "Command history could not be saved",
-        detail: extractErrorMessage(error),
-      },
-    });
+    logWarn(
+      "terminal",
+      "Command history could not be saved",
+      extractErrorMessage(error),
+    );
   }
 }

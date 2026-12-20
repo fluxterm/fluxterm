@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use encoding_rs::Encoding;
+use fluxterm_logging::log_line;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -183,6 +184,16 @@ impl SerialManager {
             builder.open_native_async().map_err(map_open_error)
         })
         .await
+        .inspect_err(|error| {
+            if error.code != "serial_connect_cancelled" {
+                log_line!(
+                    Warn,
+                    "serial",
+                    "Failed to open serial port{}",
+                    error.log_cause()
+                );
+            }
+        })
     }
 
     /// 在串口专属 runtime 中打开端口并启动收发循环。
@@ -441,6 +452,7 @@ impl SerialManager {
             drop(port);
             drop(port_claim.take());
             if let Some(error) = final_error {
+                log_line!(Warn, "serial", "Serial session failed{}", error.log_cause());
                 task_event(EngineEvent::SessionStatus {
                     session_id: task_session_id,
                     state: SessionState::Error,

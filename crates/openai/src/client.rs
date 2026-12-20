@@ -2,10 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use fluxterm_logging::{LogLevel, create_operation_id, log_event};
+use fluxterm_logging::{duration, log_line};
 use reqwest::StatusCode;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::error::OpenAiError;
 use crate::prompts::build_session_chat_messages;
@@ -120,7 +120,6 @@ async fn complete_chat(
     config: &OpenAiClientConfig,
     messages: Vec<ChatMessage>,
 ) -> Result<OpenAiSessionChatResponse, OpenAiError> {
-    let operation_id = create_operation_id();
     let started = Instant::now();
     let result = async {
         let response = request_chat_completion(config, messages, false).await?;
@@ -137,21 +136,16 @@ async fn complete_chat(
     .await;
     match result {
         Ok(response) => {
-            log_event!(
-                LogLevel::Info,
-                "openai.request.succeeded",
-                Some(&operation_id),
-                json!({
-                    "provider": "openaiCompatible",
-                    "model": config.model,
-                    "status": "succeeded",
-                    "durationMs": started.elapsed().as_millis(),
-                }),
+            log_line!(
+                Info,
+                "ai",
+                "AI request completed (duration={})",
+                duration(started.elapsed())
             );
             Ok(response)
         }
         Err(error) => {
-            log_openai_failure(config, &operation_id, started.elapsed(), &error);
+            log_openai_failure(started.elapsed(), &error);
             Err(error)
         }
     }
@@ -169,40 +163,29 @@ async fn stream_chat_completion(
     mut on_chunk: impl FnMut(&str) -> Result<(), OpenAiError>,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(), OpenAiError> {
-    let operation_id = create_operation_id();
     let started = Instant::now();
     let result = stream_chat_completion_inner(config, messages, &mut on_chunk, &is_cancelled).await;
     match result {
         Ok(StreamCompletion::Succeeded) => {
-            log_event!(
-                LogLevel::Info,
-                "openai.request.succeeded",
-                Some(&operation_id),
-                json!({
-                    "provider": "openaiCompatible",
-                    "model": config.model,
-                    "status": "succeeded",
-                    "durationMs": started.elapsed().as_millis(),
-                }),
+            log_line!(
+                Info,
+                "ai",
+                "AI request completed (duration={})",
+                duration(started.elapsed())
             );
             Ok(())
         }
         Ok(StreamCompletion::Cancelled) => {
-            log_event!(
-                LogLevel::Info,
-                "openai.request.cancelled",
-                Some(&operation_id),
-                json!({
-                    "provider": "openaiCompatible",
-                    "model": config.model,
-                    "status": "cancelled",
-                    "durationMs": started.elapsed().as_millis(),
-                }),
+            log_line!(
+                Info,
+                "ai",
+                "AI request cancelled (duration={})",
+                duration(started.elapsed())
             );
             Ok(())
         }
         Err(error) => {
-            log_openai_failure(config, &operation_id, started.elapsed(), &error);
+            log_openai_failure(started.elapsed(), &error);
             Err(error)
         }
     }
@@ -270,38 +253,28 @@ async fn stream_chat_completion_inner(
     Ok(StreamCompletion::Succeeded)
 }
 
-fn log_openai_failure(
-    config: &OpenAiClientConfig,
-    operation_id: &str,
-    duration: Duration,
-    error: &OpenAiError,
-) {
-    log_event!(
-        LogLevel::Warn,
-        "openai.request.failed",
-        Some(operation_id),
-        json!({
-            "provider": "openaiCompatible",
-            "model": config.model,
-            "status": "failed",
-            "durationMs": duration.as_millis(),
-            "error": {
-                "code": openai_error_code(error),
-                "message": "OpenAI request failed",
-            }
-        }),
+/// 只记录分类后的失败原因，避免服务端响应进入日志。
+fn log_openai_failure(elapsed: Duration, error: &OpenAiError) {
+    log_line!(
+        Warn,
+        "ai",
+        "AI request failed: {} (duration={})",
+        openai_error_reason(error),
+        duration(elapsed)
     );
 }
 
-fn openai_error_code(error: &OpenAiError) -> &'static str {
+/// 只允许稳定的错误分类进入日志。
+fn openai_error_reason(error: &OpenAiError) -> String {
     match error {
-        OpenAiError::Config(_) => "openai_config_invalid",
-        OpenAiError::Request(_) => "openai_request_failed",
-        OpenAiError::RateLimited(_) => "openai_rate_limited",
-        OpenAiError::Timeout(_) => "openai_timeout",
-        OpenAiError::Http(_, _) => "openai_http_error",
-        OpenAiError::ResponseInvalid(_) => "openai_response_invalid",
+        OpenAiError::Config(_) => "Invalid configuration",
+        OpenAiError::Request(_) => "Connection or request error",
+        OpenAiError::RateLimited(_) => "Rate limit exceeded",
+        OpenAiError::Timeout(_) => "Request timed out",
+        OpenAiError::Http(status, _) => return format!("HTTP {status}"),
+        OpenAiError::ResponseInvalid(_) => "Invalid response",
     }
+    .to_owned()
 }
 
 fn attach_bearer_auth(request: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {

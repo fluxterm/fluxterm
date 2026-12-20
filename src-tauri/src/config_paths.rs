@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use fluxterm_engine::EngineError;
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::log_line;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
 
@@ -254,24 +253,18 @@ fn resolve_pending_root(
 
 /// 严格加载 dotenv 文件（仅 debug 构建启用）。
 #[cfg(debug_assertions)]
-pub fn load_dotenv_strict() -> Result<(), String> {
+pub fn load_dotenv_strict() -> Result<(), &'static str> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let tauri_env_path = manifest_dir.join(".env");
     if tauri_env_path.exists() {
-        return dotenvy::from_path(&tauri_env_path).map_err(|error| {
-            format!(
-                "[fluxterm] failed to load dotenv from {}: {}",
-                tauri_env_path.display(),
-                error
-            )
-        });
+        return dotenvy::from_path(&tauri_env_path).map_err(|_| "[config] Failed to load development environment: Check file permissions and syntax");
     }
     Ok(())
 }
 
 /// release 构建不加载 dotenv，避免本地开发文件影响生产行为。
 #[cfg(not(debug_assertions))]
-pub fn load_dotenv_strict() -> Result<(), String> {
+pub fn load_dotenv_strict() -> Result<(), &'static str> {
     Ok(())
 }
 
@@ -379,18 +372,10 @@ fn resolve_startup_root(
             }
             return (path, ConfigDirectorySource::Environment, None);
         }
-        log_event!(
-            LogLevel::Warn,
-            "config.path.resolve.failed",
-            None,
-            json!({
-                "sourceType": "env",
-                "error": {
-                    "code": "config_dir_env_empty",
-                    "message": "The configuration directory environment variable is empty and was ignored",
-                    "detail": Option::<String>::None,
-                }
-            }),
+        log_line!(
+            Warn,
+            "config",
+            "Ignoring empty configuration directory environment variable"
         );
     }
 

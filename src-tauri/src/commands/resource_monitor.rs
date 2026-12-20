@@ -1,7 +1,6 @@
 //! 资源监控命令。
 use fluxterm_engine::{EngineError, HostProfile};
-use fluxterm_logging::{LogLevel, log_event};
-use serde_json::json;
+use fluxterm_logging::log_line;
 use tauri::{AppHandle, State};
 
 use crate::commands::ssh::resolve_ssh_connect_plan;
@@ -34,35 +33,23 @@ pub async fn resource_monitor_start_ssh(
     security: State<'_, SecurityState>,
     session_id: String,
     profile: HostProfile,
-    operation_id: String,
     interval_sec: u64,
 ) -> Result<(), EngineError> {
     let plan = resolve_ssh_connect_plan(&app, &security, &profile)
         .await
         .inspect_err(|error| {
-            log_event!(
-                LogLevel::Warn,
-                "resource.monitor.ssh.failed",
-                Some(&operation_id),
-                json!({
-                    "sessionId": session_id.clone(),
-                    "profileId": profile.id.clone(),
-                    "host": profile.host.clone(),
-                    "user": profile.username.clone(),
-                    "connectionPurpose": "resourceMonitor",
-                    "error": {
-                        "code": error.code.clone(),
-                        "message": "Resource monitor SSH connection failed",
-                        "detail": error.details.clone().unwrap_or(error.message.clone()),
-                    }
-                }),
+            log_line!(
+                Warn,
+                "monitor",
+                "Failed to start resource monitor for {}{}",
+                fluxterm_logging::host(&profile.host),
+                error.log_cause()
             );
         })?;
     state.start_ssh(SshResourceMonitorStartRequest {
         app,
         session_id,
         profile: plan.profile,
-        operation_id,
         expected_host_key: plan.expected_host_key,
         jump_spec: plan.jump_spec,
         interval_sec: interval_sec.max(MIN_RESOURCE_MONITOR_INTERVAL_SEC),

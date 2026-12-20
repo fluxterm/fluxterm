@@ -2,6 +2,7 @@
  * 应用编排层。
  * 职责：聚合 settings/profiles/layout/session/terminal/sftp 等领域能力并组装主界面。
  */
+import { createSerialConnectId } from "@/features/serial/core/commands";
 import {
   Suspense,
   lazy,
@@ -152,7 +153,6 @@ import {
   extractErrorMessage,
   translateAppError,
 } from "@/shared/errors/appError";
-import { createOperationId } from "@/shared/logging";
 import {
   clampBackgroundVideoReplayIntervalSec,
   normalizeBackgroundMediaType,
@@ -1145,7 +1145,7 @@ export default function AppShell() {
       }
       const requestId = profile.id || `port:${profile.portName}`;
       const runtime = {
-        operationId: createOperationId(),
+        operationId: createSerialConnectId(),
         cancelled: false,
       };
       serialConnectRuntimeRef.current[requestId] = runtime;

@@ -6,24 +6,8 @@
 //! - worker 池并发处理 mkdir/文件传输
 //! - 聚合器统一汇报 job 级进度与最终状态
 //!
-//! 本模块同时定义 SFTP 传输日志事件约定，作为实现侧唯一说明来源。
-//! 当前约定如下：
-//!
-//! - 开始事件：
-//!   - `sftp_upload_start`
-//!   - `sftp_download_start`
-//! - 成功事件：
-//!   - `sftp_upload_success`
-//!   - `sftp_download_success`
-//!   - 批量任务会使用独立的 `*_batch_*` / `*_dir_*` 事件名
-//! - 失败事件：
-//!   - `sftp_upload_failed`
-//!   - `sftp_download_failed`
-//!   - 初始化、目录、重命名等失败会使用对应操作名
-//!
-//! 上传与下载日志仅记录会话、耗时和最终字节数，不记录路径或文件名。
-//! `elapsed_ms`、`transferred_bytes` 与 `total_bytes`。成功事件额外记录平均速率，
-//! 失败事件额外记录 `error_code`、`error_message` 与 `error_detail`。
+//! 传输终态统一由会话层合并任务结果与进度后记录。此处只记录内部阶段与独立文件操作，
+//! 不输出路径和文件名。窗口统计及吞吐量由可选的性能遥测独立采集。
 const SFTP_DOWNLOAD_FAILED_CODE: &str = "sftp_download_failed";
 const SFTP_INIT_FAILED_CODE: &str = "sftp_init_failed";
 const SFTP_LIST_FAILED_CODE: &str = "sftp_list_failed";
@@ -39,7 +23,6 @@ use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,7 +41,7 @@ use crate::types::{
     EngineEvent, EventCallback, SftpEntry, SftpEntryKind, SftpProgress, SftpProgressOp,
     SftpTransferKind, SftpTransferStatus,
 };
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::{duration, log_line};
 #[cfg(feature = "performance-telemetry")]
 use fluxterm_performance_telemetry::{
     HistogramAccumulator, MetricBatch, MetricUnit, MetricWindow, PerformanceDomain, RecordOutcome,
@@ -77,73 +60,6 @@ pub(crate) struct SftpConnectionIdentity<'a> {
     #[cfg_attr(not(feature = "performance-telemetry"), allow(dead_code))]
     pub(crate) target_port: u16,
     pub(crate) transfer_id: &'a str,
-}
-
-/// SFTP 传输日志上下文。
-struct TransferLogContext<'a> {
-    session_id: &'a str,
-    elapsed_ms: u128,
-    transferred_bytes: u64,
-    total_bytes: Option<u64>,
-}
-
-/// SFTP 业务日志事件；枚举保证事件名和级别均为编译期固定值。
-#[derive(Clone, Copy)]
-enum SftpLogEvent {
-    UploadSucceeded,
-    UploadFailed,
-    UploadPathsSucceeded,
-    UploadPathsFailed,
-    UploadPathsCancelled,
-    DownloadSucceeded,
-    DownloadFailed,
-    DownloadDirectorySucceeded,
-    DownloadDirectoryFailed,
-    ListFailed,
-    RenameFailed,
-    RemoveFailed,
-    MkdirFailed,
-    ResolvePathFailed,
-}
-
-impl SftpLogEvent {
-    /// 按事件目录约定写入固定事件名和级别。
-    fn record(self, fields: Value) {
-        match self {
-            Self::UploadSucceeded => {
-                log_event!(LogLevel::Info, "sftp.upload.succeeded", None, fields)
-            }
-            Self::UploadFailed => log_event!(LogLevel::Warn, "sftp.upload.failed", None, fields),
-            Self::UploadPathsSucceeded => {
-                log_event!(LogLevel::Info, "sftp.upload.paths.succeeded", None, fields)
-            }
-            Self::UploadPathsFailed => {
-                log_event!(LogLevel::Warn, "sftp.upload.paths.failed", None, fields)
-            }
-            Self::UploadPathsCancelled => {
-                log_event!(LogLevel::Info, "sftp.upload.paths.cancelled", None, fields)
-            }
-            Self::DownloadSucceeded => {
-                log_event!(LogLevel::Info, "sftp.download.succeeded", None, fields)
-            }
-            Self::DownloadFailed => {
-                log_event!(LogLevel::Warn, "sftp.download.failed", None, fields)
-            }
-            Self::DownloadDirectorySucceeded => {
-                log_event!(LogLevel::Info, "sftp.download.dir.succeeded", None, fields)
-            }
-            Self::DownloadDirectoryFailed => {
-                log_event!(LogLevel::Warn, "sftp.download.dir.failed", None, fields)
-            }
-            Self::ListFailed => log_event!(LogLevel::Warn, "sftp.list.failed", None, fields),
-            Self::RenameFailed => log_event!(LogLevel::Warn, "sftp.rename.failed", None, fields),
-            Self::RemoveFailed => log_event!(LogLevel::Warn, "sftp.remove.failed", None, fields),
-            Self::MkdirFailed => log_event!(LogLevel::Warn, "sftp.mkdir.failed", None, fields),
-            Self::ResolvePathFailed => {
-                log_event!(LogLevel::Warn, "sftp.resolve.path.failed", None, fields)
-            }
-        }
-    }
 }
 
 /// SFTP 传输进度回调上下文。
@@ -693,18 +609,20 @@ pub async fn sftp_list(
     path: &str,
 ) -> Result<Vec<SftpEntry>, EngineError> {
     let started = Instant::now();
-    log_event!(LogLevel::Debug, "sftp.list.started", None, json!({}),);
-    let sftp = open_sftp(session).await?;
+    log_line!(Debug, "sftp", "Listing directory");
+    let sftp = open_sftp(session).await.inspect_err(log_channel_failure)?;
     let entries = sftp.read_dir(path.to_string()).await.map_err(|err| {
         let err = EngineError::with_detail(
             SFTP_LIST_FAILED_CODE,
             "Failed to read the directory",
             err.to_string(),
         );
-        log_sftp_path_failure(
-            SftpLogEvent::ListFailed,
-            started.elapsed().as_millis(),
-            &err,
+        log_line!(
+            Warn,
+            "sftp",
+            "Failed to list directory{} (duration={})",
+            err.log_cause(),
+            duration(started.elapsed())
         );
         err
     })?;
@@ -747,14 +665,12 @@ pub async fn sftp_list(
         });
     }
     results.sort_by(|a, b| a.name.cmp(&b.name));
-    log_event!(
-        LogLevel::Debug,
-        "sftp.list.succeeded",
-        None,
-        json!({
-            "durationMs": started.elapsed().as_millis(),
-            "entryCount": results.len(),
-        }),
+    log_line!(
+        Debug,
+        "sftp",
+        "Directory listed (items={}, duration={})",
+        results.len(),
+        duration(started.elapsed())
     );
     Ok(results)
 }
@@ -817,7 +733,6 @@ pub(crate) async fn sftp_upload(
         transfer_id,
         ..
     } = identity;
-    let started = Instant::now();
     let display_name = file_name_from_path(local_path);
     let item_label = items_label(Some(1));
     let (sftp, limits) = open_raw_sftp(session).await?;
@@ -848,15 +763,7 @@ pub(crate) async fn sftp_upload(
         status: SftpTransferStatus::Running,
     };
     emit_transfer_progress(on_event, progress_context, 0);
-    log_event!(
-        LogLevel::Debug,
-        "sftp.upload.started",
-        None,
-        json!({
-            "sessionId": session_id,
-            "totalBytes": total.unwrap_or(0),
-        }),
-    );
+    log_line!(Debug, "sftp", "Starting upload");
     let handle = sftp
         .open(
             remote_path.to_string(),
@@ -934,16 +841,6 @@ pub(crate) async fn sftp_upload(
                         if let Some(performance) = performance.as_mut() {
                             performance.requests_discarded(in_flight.len() + 1);
                         }
-                        log_sftp_failure(
-                            SftpLogEvent::UploadFailed,
-                            &TransferLogContext {
-                                session_id,
-                                elapsed_ms: started.elapsed().as_millis(),
-                                transferred_bytes: transferred,
-                                total_bytes: total,
-                            },
-                            &err,
-                        );
                         in_flight.abort_all();
                         let _ = sftp.close(handle_id.clone()).await;
                         let _ = sftp.close_session();
@@ -962,16 +859,6 @@ pub(crate) async fn sftp_upload(
                             SFTP_TRANSFER_FAILED_CODE,
                             "Failed to write file data",
                             err.to_string(),
-                        );
-                        log_sftp_failure(
-                            SftpLogEvent::UploadFailed,
-                            &TransferLogContext {
-                                session_id,
-                                elapsed_ms: started.elapsed().as_millis(),
-                                transferred_bytes: transferred,
-                                total_bytes: total,
-                            },
-                            &err,
                         );
                         in_flight.abort_all();
                         let _ = sftp.close(handle_id.clone()).await;
@@ -1055,16 +942,6 @@ pub(crate) async fn sftp_upload(
                 if let Some(performance) = performance.as_mut() {
                     performance.requests_discarded(in_flight.len() + 1);
                 }
-                log_sftp_failure(
-                    SftpLogEvent::UploadFailed,
-                    &TransferLogContext {
-                        session_id,
-                        elapsed_ms: started.elapsed().as_millis(),
-                        transferred_bytes: transferred,
-                        total_bytes: total,
-                    },
-                    &err,
-                );
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
                 let _ = sftp.close_session();
@@ -1083,16 +960,6 @@ pub(crate) async fn sftp_upload(
                     SFTP_TRANSFER_FAILED_CODE,
                     "Failed to write file data",
                     err.to_string(),
-                );
-                log_sftp_failure(
-                    SftpLogEvent::UploadFailed,
-                    &TransferLogContext {
-                        session_id,
-                        elapsed_ms: started.elapsed().as_millis(),
-                        transferred_bytes: transferred,
-                        total_bytes: total,
-                    },
-                    &err,
                 );
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
@@ -1122,15 +989,6 @@ pub(crate) async fn sftp_upload(
             ..progress_context
         },
         transferred,
-    );
-    log_sftp_success(
-        SftpLogEvent::UploadSucceeded,
-        &TransferLogContext {
-            session_id,
-            elapsed_ms: started.elapsed().as_millis(),
-            transferred_bytes: transferred,
-            total_bytes: total,
-        },
     );
     #[cfg(feature = "performance-telemetry")]
     if let Some(performance) = performance.as_mut() {
@@ -1194,7 +1052,6 @@ pub(crate) async fn sftp_upload_paths(
         transfer_id,
         ..
     } = identity;
-    let started = Instant::now();
     let local_roots: Vec<PathBuf> = local_paths
         .iter()
         .filter(|path| !path.trim().is_empty())
@@ -1243,15 +1100,7 @@ pub(crate) async fn sftp_upload_paths(
             .clone(),
         None,
     );
-    log_event!(
-        LogLevel::Debug,
-        "sftp.upload.paths.started",
-        None,
-        json!({
-            "sessionId": session_id,
-            "mode": "pipeline",
-        }),
-    );
+    log_line!(Debug, "sftp", "Starting batch upload");
 
     let (task_tx, task_rx) = mpsc::unbounded_channel::<UploadPipelineTask>();
     let task_rx = Arc::new(TokioMutex::new(task_rx));
@@ -1286,17 +1135,11 @@ pub(crate) async fn sftp_upload_paths(
             &emit_context,
             cancel_flag,
         ) {
-            log_event!(
-                LogLevel::Warn,
-                "sftp.upload.paths.stream.failed",
-                None,
-                json!({
-                    "error": {
-                        "code": err.code,
-                        "message": err.message,
-                        "detail": err.details,
-                    }
-                }),
+            log_line!(
+                Debug,
+                "sftp",
+                "Failed to scan upload source{}",
+                err.log_cause()
             );
             pipeline_discover_failed_item(&state, &emit_context);
         }
@@ -1319,34 +1162,13 @@ pub(crate) async fn sftp_upload_paths(
             Ok(()) => {}
             Err(err) => {
                 worker_failed = true;
-                log_event!(
-                    LogLevel::Warn,
-                    "sftp.upload.paths.worker.failed",
-                    None,
-                    json!({
-                        "error": {
-                            "code": err.code,
-                            "message": err.message,
-                            "detail": err.details,
-                        }
-                    }),
-                );
+                log_line!(Debug, "sftp", "Upload worker failed{}", err.log_cause());
             }
         }
     }
 
     if is_transfer_cancelled(cancel_flag) {
-        let snapshot =
-            finalize_pipeline_state(&state, &emit_context, SftpTransferStatus::Cancelled);
-        log_sftp_success(
-            SftpLogEvent::UploadPathsCancelled,
-            &TransferLogContext {
-                session_id,
-                elapsed_ms: started.elapsed().as_millis(),
-                transferred_bytes: snapshot.transferred,
-                total_bytes: snapshot.total_bytes,
-            },
-        );
+        finalize_pipeline_state(&state, &emit_context, SftpTransferStatus::Cancelled);
         return Ok(());
     }
 
@@ -1367,35 +1189,14 @@ pub(crate) async fn sftp_upload_paths(
     } else {
         SftpTransferStatus::Failed
     };
-    let snapshot = finalize_pipeline_state(&state, &emit_context, final_status);
+    finalize_pipeline_state(&state, &emit_context, final_status);
 
     match final_status {
-        SftpTransferStatus::Success | SftpTransferStatus::PartialSuccess => {
-            log_sftp_success(
-                SftpLogEvent::UploadPathsSucceeded,
-                &TransferLogContext {
-                    session_id,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    transferred_bytes: snapshot.transferred,
-                    total_bytes: snapshot.total_bytes,
-                },
-            );
-            Ok(())
-        }
-        _ => {
-            let err = EngineError::new(SFTP_UPLOAD_FAILED_CODE, "Upload paths task failed");
-            log_sftp_failure(
-                SftpLogEvent::UploadPathsFailed,
-                &TransferLogContext {
-                    session_id,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    transferred_bytes: snapshot.transferred,
-                    total_bytes: snapshot.total_bytes,
-                },
-                &err,
-            );
-            Err(err)
-        }
+        SftpTransferStatus::Success | SftpTransferStatus::PartialSuccess => Ok(()),
+        _ => Err(EngineError::new(
+            SFTP_UPLOAD_FAILED_CODE,
+            "Upload paths task failed",
+        )),
     }
 }
 
@@ -1901,17 +1702,11 @@ async fn upload_pipeline_worker(
                 }
                 Err(err) => {
                     pipeline_fail_item(&state, &emit_context, &display_name);
-                    log_event!(
-                        LogLevel::Warn,
-                        "sftp.upload.paths.dir.failed",
-                        None,
-                        json!({
-                            "error": {
-                                "code": err.code,
-                                "message": err.message,
-                                "detail": err.details,
-                            }
-                        }),
+                    log_line!(
+                        Debug,
+                        "sftp",
+                        "Failed to create remote directory{}",
+                        err.log_cause()
                     );
                 }
             },
@@ -1925,17 +1720,11 @@ async fn upload_pipeline_worker(
                         ensure_remote_parent_dirs_raw(&raw_sftp, &remote_dir_cache, &parent).await
                 {
                     pipeline_fail_item(&state, &emit_context, &display_name);
-                    log_event!(
-                        LogLevel::Warn,
-                        "sftp.upload.paths.mkdir.parent.failed",
-                        None,
-                        json!({
-                            "error": {
-                                "code": err.code,
-                                "message": err.message,
-                                "detail": err.details,
-                            }
-                        }),
+                    log_line!(
+                        Debug,
+                        "sftp",
+                        "Failed to create parent directory{}",
+                        err.log_cause()
                     );
                     continue;
                 }
@@ -1964,18 +1753,7 @@ async fn upload_pipeline_worker(
                     Err(err) if err.code == "sftp_transfer_cancelled" => break,
                     Err(err) => {
                         pipeline_fail_item(&state, &emit_context, &display_name);
-                        log_event!(
-                            LogLevel::Warn,
-                            "sftp.upload.paths.file.failed",
-                            None,
-                            json!({
-                                "error": {
-                                    "code": err.code,
-                                    "message": err.message,
-                                    "detail": err.details,
-                                }
-                            }),
-                        );
+                        log_line!(Debug, "sftp", "Failed to upload item{}", err.log_cause());
                     }
                 }
             }
@@ -2011,17 +1789,11 @@ async fn download_pipeline_worker(
                     Ok(()) => {}
                     Err(err) => {
                         pipeline_discover_failed_item(&state, &emit_context);
-                        log_event!(
-                            LogLevel::Warn,
-                            "sftp.download.dir.mkdir.failed",
-                            None,
-                            json!({
-                                "error": {
-                                    "code": "sftp_download_dir_mkdir_failed",
-                                    "message": "Failed to create the local directory",
-                                    "detail": err.to_string(),
-                                }
-                            }),
+                        log_line!(
+                            Debug,
+                            "sftp",
+                            "Failed to create local directory{}",
+                            fluxterm_logging::cause(&err.to_string())
                         );
                     }
                 }
@@ -2063,18 +1835,7 @@ async fn download_pipeline_worker(
                     Err(err) => {
                         let _ = tokio::fs::remove_file(&local_path).await;
                         pipeline_fail_item(&state, &emit_context, &display_name);
-                        log_event!(
-                            LogLevel::Warn,
-                            "sftp.download.dir.file.failed",
-                            None,
-                            json!({
-                                "error": {
-                                    "code": err.code,
-                                    "message": err.message,
-                                    "detail": err.details,
-                                }
-                            }),
-                        );
+                        log_line!(Debug, "sftp", "Failed to download item{}", err.log_cause());
                     }
                 }
             }
@@ -2156,7 +1917,6 @@ pub(crate) async fn sftp_download(
         transfer_id,
         ..
     } = identity;
-    let started = Instant::now();
     let display_name = file_name_from_path(remote_path);
     let item_label = items_label(Some(1));
     let (sftp, limits) = open_raw_sftp(session).await?;
@@ -2165,15 +1925,7 @@ pub(crate) async fn sftp_download(
         .await
         .ok()
         .and_then(|attrs| attrs.attrs.size);
-    log_event!(
-        LogLevel::Debug,
-        "sftp.download.started",
-        None,
-        json!({
-            "sessionId": session_id,
-            "totalBytes": total.unwrap_or(0),
-        }),
-    );
+    log_line!(Debug, "sftp", "Starting download");
     let resolved_local_path = resolve_available_local_path(Path::new(local_path)).await?;
     let resolved_target_name = resolved_local_path
         .file_name()
@@ -2271,15 +2023,6 @@ pub(crate) async fn sftp_download(
                 },
                 transferred,
             );
-            log_sftp_success(
-                SftpLogEvent::DownloadSucceeded,
-                &TransferLogContext {
-                    session_id,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    transferred_bytes: transferred,
-                    total_bytes: total,
-                },
-            );
             #[cfg(feature = "performance-telemetry")]
             if let Some(performance) = performance.as_mut() {
                 performance.finish(StreamOutcome::Succeeded, transferred, 1, 0);
@@ -2304,16 +2047,6 @@ pub(crate) async fn sftp_download(
                     ..progress_context
                 },
                 transferred,
-            );
-            log_sftp_failure(
-                SftpLogEvent::DownloadFailed,
-                &TransferLogContext {
-                    session_id,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    transferred_bytes: transferred,
-                    total_bytes: total,
-                },
-                &err,
             );
             #[cfg(feature = "performance-telemetry")]
             if let Some(performance) = performance.as_mut() {
@@ -2346,7 +2079,6 @@ pub(crate) async fn sftp_download_dir(
         transfer_id,
         ..
     } = identity;
-    let started = Instant::now();
     let sftp = open_sftp(session).await?;
     let root_name = file_name_from_path(remote_path);
     let root_path = resolve_available_local_path(&Path::new(local_dir).join(&root_name)).await?;
@@ -2387,15 +2119,7 @@ pub(crate) async fn sftp_download_dir(
             .clone(),
         None,
     );
-    log_event!(
-        LogLevel::Debug,
-        "sftp.download.dir.started",
-        None,
-        json!({
-            "sessionId": session_id,
-            "mode": "pipeline",
-        }),
-    );
+    log_line!(Debug, "sftp", "Starting directory download");
 
     let (task_tx, task_rx) = mpsc::unbounded_channel::<DownloadPipelineTask>();
     let task_rx = Arc::new(TokioMutex::new(task_rx));
@@ -2432,17 +2156,11 @@ pub(crate) async fn sftp_download_dir(
     #[cfg(feature = "performance-telemetry")]
     let scan_started = Instant::now();
     if let Err(err) = stream_remote_download_tasks(&scan_ctx, "").await {
-        log_event!(
-            LogLevel::Warn,
-            "sftp.download.scan.failed",
-            None,
-            json!({
-                "error": {
-                    "code": err.code,
-                    "message": err.message,
-                    "detail": err.details,
-                }
-            }),
+        log_line!(
+            Debug,
+            "sftp",
+            "Failed to scan remote directory{}",
+            err.log_cause()
         );
         pipeline_discover_failed_item(&state, &emit_context);
     }
@@ -2464,18 +2182,7 @@ pub(crate) async fn sftp_download_dir(
             Ok(()) => {}
             Err(err) => {
                 worker_failed = true;
-                log_event!(
-                    LogLevel::Warn,
-                    "sftp.download.worker.failed",
-                    None,
-                    json!({
-                        "error": {
-                            "code": err.code,
-                            "message": err.message,
-                            "detail": err.details,
-                        }
-                    }),
-                );
+                log_line!(Debug, "sftp", "Download worker failed{}", err.log_cause());
             }
         }
     }
@@ -2502,34 +2209,13 @@ pub(crate) async fn sftp_download_dir(
     } else {
         SftpTransferStatus::Failed
     };
-    let snapshot = finalize_pipeline_state(&state, &emit_context, final_status);
+    finalize_pipeline_state(&state, &emit_context, final_status);
     match final_status {
-        SftpTransferStatus::Success | SftpTransferStatus::PartialSuccess => {
-            log_sftp_success(
-                SftpLogEvent::DownloadDirectorySucceeded,
-                &TransferLogContext {
-                    session_id,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    transferred_bytes: snapshot.transferred,
-                    total_bytes: snapshot.total_bytes,
-                },
-            );
-            Ok(())
-        }
-        _ => {
-            let err = EngineError::new(SFTP_DOWNLOAD_FAILED_CODE, "Directory download failed");
-            log_sftp_failure(
-                SftpLogEvent::DownloadDirectoryFailed,
-                &TransferLogContext {
-                    session_id,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    transferred_bytes: snapshot.transferred,
-                    total_bytes: snapshot.total_bytes,
-                },
-                &err,
-            );
-            Err(err)
-        }
+        SftpTransferStatus::Success | SftpTransferStatus::PartialSuccess => Ok(()),
+        _ => Err(EngineError::new(
+            SFTP_DOWNLOAD_FAILED_CODE,
+            "Directory download failed",
+        )),
     }
 }
 
@@ -2540,8 +2226,8 @@ pub async fn sftp_rename(
     to: &str,
 ) -> Result<(), EngineError> {
     let started = Instant::now();
-    log_event!(LogLevel::Debug, "sftp.rename.started", None, json!({}),);
-    let sftp = open_sftp(session).await?;
+    log_line!(Debug, "sftp", "Renaming entry");
+    let sftp = open_sftp(session).await.inspect_err(log_channel_failure)?;
     sftp.rename(from.to_string(), to.to_string())
         .await
         .map_err(|err| {
@@ -2550,20 +2236,20 @@ pub async fn sftp_rename(
                 "Failed to rename the remote entry",
                 err.to_string(),
             );
-            log_sftp_pair_failure(
-                SftpLogEvent::RenameFailed,
-                started.elapsed().as_millis(),
-                &err,
+            log_line!(
+                Warn,
+                "sftp",
+                "Failed to rename entry{} (duration={})",
+                err.log_cause(),
+                duration(started.elapsed())
             );
             err
         })?;
-    log_event!(
-        LogLevel::Debug,
-        "sftp.rename.succeeded",
-        None,
-        json!({
-            "durationMs": started.elapsed().as_millis(),
-        }),
+    log_line!(
+        Debug,
+        "sftp",
+        "Entry renamed (duration={})",
+        duration(started.elapsed())
     );
     Ok(())
 }
@@ -2574,24 +2260,24 @@ pub async fn sftp_remove(
     path: &str,
 ) -> Result<(), EngineError> {
     let started = Instant::now();
-    log_event!(LogLevel::Debug, "sftp.remove.started", None, json!({}),);
-    let sftp = open_sftp(session).await?;
+    log_line!(Debug, "sftp", "Removing entry");
+    let sftp = open_sftp(session).await.inspect_err(log_channel_failure)?;
     remove_remote_path_recursive(&sftp, path)
         .await
         .inspect_err(|err| {
-            log_sftp_path_failure(
-                SftpLogEvent::RemoveFailed,
-                started.elapsed().as_millis(),
-                err,
+            log_line!(
+                Warn,
+                "sftp",
+                "Failed to remove entry{} (duration={})",
+                err.log_cause(),
+                duration(started.elapsed())
             );
         })?;
-    log_event!(
-        LogLevel::Debug,
-        "sftp.remove.succeeded",
-        None,
-        json!({
-            "durationMs": started.elapsed().as_millis(),
-        }),
+    log_line!(
+        Debug,
+        "sftp",
+        "Entry removed (duration={})",
+        duration(started.elapsed())
     );
     Ok(())
 }
@@ -2602,28 +2288,28 @@ pub async fn sftp_mkdir(
     path: &str,
 ) -> Result<(), EngineError> {
     let started = Instant::now();
-    log_event!(LogLevel::Debug, "sftp.mkdir.started", None, json!({}),);
-    let sftp = open_sftp(session).await?;
+    log_line!(Debug, "sftp", "Creating directory");
+    let sftp = open_sftp(session).await.inspect_err(log_channel_failure)?;
     sftp.create_dir(path.to_string()).await.map_err(|err| {
         let err = EngineError::with_detail(
             SFTP_MKDIR_FAILED_CODE,
             "Failed to create the directory",
             err.to_string(),
         );
-        log_sftp_path_failure(
-            SftpLogEvent::MkdirFailed,
-            started.elapsed().as_millis(),
-            &err,
+        log_line!(
+            Warn,
+            "sftp",
+            "Failed to create directory{} (duration={})",
+            err.log_cause(),
+            duration(started.elapsed())
         );
         err
     })?;
-    log_event!(
-        LogLevel::Debug,
-        "sftp.mkdir.succeeded",
-        None,
-        json!({
-            "durationMs": started.elapsed().as_millis(),
-        }),
+    log_line!(
+        Debug,
+        "sftp",
+        "Directory created (duration={})",
+        duration(started.elapsed())
     );
     Ok(())
 }
@@ -2633,36 +2319,27 @@ pub async fn sftp_home(
     session: &client::Handle<super::session::ClientHandler>,
 ) -> Result<String, EngineError> {
     let started = Instant::now();
-    log_event!(LogLevel::Debug, "sftp.home.started", None, json!({}),);
-    let sftp = open_sftp(session).await?;
+    log_line!(Debug, "sftp", "Resolving home directory");
+    let sftp = open_sftp(session).await.inspect_err(log_channel_failure)?;
     let home = sftp.canonicalize(".").await.map_err(|err| {
         let err = EngineError::with_detail(
             "sftp_home_failed",
             "Failed to get the home directory",
             err.to_string(),
         );
-        log_event!(
-            LogLevel::Warn,
-            "sftp.home.failed",
-            None,
-            json!({
-                "durationMs": started.elapsed().as_millis(),
-                "error": {
-                    "code": err.code.clone(),
-                    "message": err.message.clone(),
-                    "detail": err.details.clone(),
-                }
-            }),
+        log_line!(
+            Warn,
+            "sftp",
+            "Failed to resolve home directory{}",
+            err.log_cause()
         );
         err
     })?;
-    log_event!(
-        LogLevel::Debug,
-        "sftp.home.succeeded",
-        None,
-        json!({
-            "durationMs": started.elapsed().as_millis(),
-        }),
+    log_line!(
+        Debug,
+        "sftp",
+        "Home directory resolved (duration={})",
+        duration(started.elapsed())
     );
     Ok(home)
 }
@@ -2673,33 +2350,28 @@ pub async fn sftp_resolve_path(
     path: &str,
 ) -> Result<String, EngineError> {
     let started = Instant::now();
-    log_event!(
-        LogLevel::Debug,
-        "sftp.resolve.path.started",
-        None,
-        json!({}),
-    );
-    let sftp = open_sftp(session).await?;
+    log_line!(Debug, "sftp", "Resolving remote path");
+    let sftp = open_sftp(session).await.inspect_err(log_channel_failure)?;
     let resolved = sftp.canonicalize(path).await.map_err(|err| {
         let err = EngineError::with_detail(
             "sftp_resolve_path_failed",
             "Failed to resolve the remote path",
             err.to_string(),
         );
-        log_sftp_path_failure(
-            SftpLogEvent::ResolvePathFailed,
-            started.elapsed().as_millis(),
-            &err,
+        log_line!(
+            Warn,
+            "sftp",
+            "Failed to resolve remote path{} (duration={})",
+            err.log_cause(),
+            duration(started.elapsed())
         );
         err
     })?;
-    log_event!(
-        LogLevel::Debug,
-        "sftp.resolve.path.succeeded",
-        None,
-        json!({
-            "durationMs": started.elapsed().as_millis(),
-        }),
+    log_line!(
+        Debug,
+        "sftp",
+        "Remote path resolved (duration={})",
+        duration(started.elapsed())
     );
     Ok(resolved)
 }
@@ -3205,7 +2877,7 @@ fn finalize_pipeline_state(
     state: &Arc<Mutex<PipelineProgressState>>,
     context: &PipelineEmitContext,
     status: SftpTransferStatus,
-) -> PipelineProgressState {
+) {
     let mut guard = state.lock().expect("pipeline progress mutex poisoned");
     guard.status = status;
     let snapshot = guard.clone();
@@ -3228,7 +2900,6 @@ fn finalize_pipeline_state(
         );
     }
     emit_pipeline_progress(context, &snapshot, None);
-    snapshot
 }
 
 fn relative_path_to_local_path(relative_path: &str) -> PathBuf {
@@ -3295,70 +2966,25 @@ fn file_name_from_path(path: &str) -> String {
         .to_string()
 }
 
-/// 记录 SFTP 传输成功日志。
-fn log_sftp_success(event: SftpLogEvent, context: &TransferLogContext<'_>) {
-    event.record(json!({
-        "sessionId": context.session_id,
-        "durationMs": context.elapsed_ms,
-        "bytes": context.transferred_bytes,
-        "totalBytes": context.total_bytes.unwrap_or(0),
-    }));
-}
-
-/// 记录 SFTP 传输失败日志。
-fn log_sftp_failure(event: SftpLogEvent, context: &TransferLogContext<'_>, err: &EngineError) {
-    event.record(json!({
-        "sessionId": context.session_id,
-        "durationMs": context.elapsed_ms,
-        "bytes": context.transferred_bytes,
-        "totalBytes": context.total_bytes.unwrap_or(0),
-        "error": {
-            "code": err.code,
-            "message": err.message,
-            "detail": err.details,
-        }
-    }));
-}
-
-/// 记录仅包含单一路径的 SFTP 操作失败日志。
-fn log_sftp_path_failure(event: SftpLogEvent, elapsed_ms: u128, err: &EngineError) {
-    event.record(json!({
-        "durationMs": elapsed_ms,
-        "error": {
-            "code": err.code,
-            "message": err.message,
-            "detail": err.details,
-        }
-    }));
-}
-
-/// 记录包含源路径和目标路径的 SFTP 操作失败日志。
-fn log_sftp_pair_failure(event: SftpLogEvent, elapsed_ms: u128, err: &EngineError) {
-    event.record(json!({
-        "durationMs": elapsed_ms,
-        "error": {
-            "code": err.code,
-            "message": err.message,
-            "detail": err.details,
-        }
-    }));
-}
-
 /// 记录 SFTP 初始化阶段超时，便于分析服务端兼容性。
-fn log_sftp_init_timeout(stage: &str, mode: &str) {
-    log_event!(
-        LogLevel::Warn,
-        "sftp.initialization.failed",
-        None,
-        json!({
-            "stage": stage,
-            "mode": mode,
-            "timeoutMs": SFTP_INIT_STAGE_TIMEOUT_MS,
-            "error": {
-                "code": "sftp_init_timeout",
-                "message": "SFTP initialization timed out",
-            }
-        }),
+fn log_sftp_init_timeout(stage: &'static str, mode: &'static str) {
+    log_line!(
+        Debug,
+        "sftp",
+        "Initialization timed out (stage={}, mode={}, timeout={})",
+        stage,
+        mode,
+        duration(Duration::from_millis(SFTP_INIT_STAGE_TIMEOUT_MS))
+    );
+}
+
+/// 普通文件操作在打开通道失败时记录一次，传输任务交由统一的终态处理记录。
+fn log_channel_failure(error: &EngineError) {
+    log_line!(
+        Warn,
+        "sftp",
+        "Failed to open SFTP channel{}",
+        error.log_cause()
     );
 }
 

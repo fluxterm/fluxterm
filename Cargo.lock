@@ -1721,8 +1721,6 @@ name = "fluxterm-logging"
 version = "0.12.0"
 dependencies = [
  "log",
- "serde_json",
- "uuid",
 ]
 
 [[package]]

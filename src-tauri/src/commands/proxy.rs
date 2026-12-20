@@ -13,21 +13,18 @@ pub async fn proxy_open(
     app: AppHandle,
     state: State<'_, EngineState>,
     spec: ProxySpec,
-    operation_id: Option<String>,
 ) -> Result<ProxyRuntime, EngineError> {
     let engine: Arc<Engine> = Arc::clone(&state.engine);
     let on_event = build_event_bridge(app);
-    tauri::async_runtime::spawn_blocking({
-        move || engine.proxy_open(spec, on_event, operation_id.as_deref())
-    })
-    .await
-    .map_err(|err| {
-        EngineError::with_detail(
-            fluxterm_engine::SESSION_COMMAND_FAILED_CODE,
-            "Failed to create the proxy instance",
-            err.to_string(),
-        )
-    })?
+    tauri::async_runtime::spawn_blocking(move || engine.proxy_open(spec, on_event))
+        .await
+        .map_err(|err| {
+            EngineError::with_detail(
+                fluxterm_engine::SESSION_COMMAND_FAILED_CODE,
+                "Failed to create the proxy instance",
+                err.to_string(),
+            )
+        })?
 }
 
 #[tauri::command]
@@ -35,20 +32,17 @@ pub async fn proxy_open(
 pub async fn proxy_close(
     state: State<'_, EngineState>,
     proxy_id: String,
-    operation_id: Option<String>,
 ) -> Result<(), EngineError> {
     let engine: Arc<Engine> = Arc::clone(&state.engine);
-    tauri::async_runtime::spawn_blocking({
-        move || engine.proxy_close(&proxy_id, operation_id.as_deref())
-    })
-    .await
-    .map_err(|err| {
-        EngineError::with_detail(
-            fluxterm_engine::SESSION_COMMAND_FAILED_CODE,
-            "Failed to close the proxy instance",
-            err.to_string(),
-        )
-    })?
+    tauri::async_runtime::spawn_blocking(move || engine.proxy_close(&proxy_id))
+        .await
+        .map_err(|err| {
+            EngineError::with_detail(
+                fluxterm_engine::SESSION_COMMAND_FAILED_CODE,
+                "Failed to close the proxy instance",
+                err.to_string(),
+            )
+        })?
 }
 
 #[tauri::command]
@@ -68,12 +62,9 @@ pub async fn proxy_list(state: State<'_, EngineState>) -> Result<Vec<ProxyRuntim
 
 #[tauri::command]
 /// 关闭全部代理实例。
-pub async fn proxy_close_all(
-    state: State<'_, EngineState>,
-    operation_id: Option<String>,
-) -> Result<(), EngineError> {
+pub async fn proxy_close_all(state: State<'_, EngineState>) -> Result<(), EngineError> {
     let engine: Arc<Engine> = Arc::clone(&state.engine);
-    tauri::async_runtime::spawn_blocking(move || engine.proxy_close_all(operation_id.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || engine.proxy_close_all())
         .await
         .map_err(|err| {
             EngineError::with_detail(

@@ -184,14 +184,11 @@ export default function useMainAppearance({
           if (disposed) return;
           scheduleFloatingWindowReveal();
         }
-        logWarn("settings.background.media.load.failed", {
-          mediaType: backgroundMediaType,
-          error: {
-            code: "background_media_load_failed",
-            message: "Background media could not be loaded",
-            detail: extractErrorMessage(error),
-          },
-        });
+        logWarn(
+          "config",
+          "Background media could not be loaded",
+          extractErrorMessage(error),
+        );
       }
     })();
 

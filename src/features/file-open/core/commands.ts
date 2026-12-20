@@ -3,7 +3,6 @@
  * 职责：封装本地文件打开与远端编辑实例的 tauri 命令调用。
  */
 import { invokeTauriCommand } from "@/shared/tauri/commands";
-import { createOperationId } from "@/shared/logging";
 import type { RemoteEditSnapshot, SftpEntry } from "@/types";
 
 type RemoteEditOpenTarget = {
@@ -40,7 +39,6 @@ export async function openRemoteFileForEditing(
       },
       entry,
       defaultEditorPath: defaultEditorPath.trim() || null,
-      operationId: createOperationId(),
     },
   });
 }
@@ -54,7 +52,6 @@ export async function listRemoteEditSessions() {
 export async function confirmRemoteEditUpload(instanceId: string) {
   return invokeTauriCommand<RemoteEditSnapshot>("remote_edit_confirm_upload", {
     instanceId,
-    operationId: createOperationId(),
   });
 }
 
@@ -62,6 +59,5 @@ export async function confirmRemoteEditUpload(instanceId: string) {
 export async function dismissRemoteEditPending(instanceId: string) {
   return invokeTauriCommand<RemoteEditSnapshot>("remote_edit_dismiss_pending", {
     instanceId,
-    operationId: createOperationId(),
   });
 }

@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use serde_json::json;
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep};
 
@@ -12,26 +11,29 @@ use crate::proxy::{ProxyHandle, close_proxy, open_proxy};
 use crate::proxy_error_codes::{
     PROXY_BIND_CONFLICT_CODE, PROXY_NOT_FOUND_CODE, PROXY_SHUTDOWN_TIMEOUT_CODE,
 };
-use crate::types::{EventCallback, ProxyRuntime, ProxySpec, ProxyStatus};
-use fluxterm_logging::{LogLevel, log_event};
+use crate::types::{EventCallback, ProxyProtocol, ProxyRuntime, ProxySpec, ProxyStatus};
+use fluxterm_logging::{duration, endpoint, log_line};
 
 const CLOSE_WAIT_TIMEOUT_MS: u64 = 2500;
+
+/// 使用协议的常见拼写，避免将内部枚举名称暴露给日志读者。
+fn protocol_name(protocol: ProxyProtocol) -> &'static str {
+    match protocol {
+        ProxyProtocol::Http => "HTTP",
+        ProxyProtocol::Socks5 => "SOCKS5",
+    }
+}
 
 /// 代理后端抽象。
 pub trait ProxyBackend: Send + Sync {
     /// 创建代理实例。
-    fn open(
-        &self,
-        spec: ProxySpec,
-        on_event: EventCallback,
-        operation_id: Option<&str>,
-    ) -> Result<ProxyRuntime, EngineError>;
+    fn open(&self, spec: ProxySpec, on_event: EventCallback) -> Result<ProxyRuntime, EngineError>;
     /// 关闭代理实例。
-    fn close(&self, proxy_id: &str, operation_id: Option<&str>) -> Result<(), EngineError>;
+    fn close(&self, proxy_id: &str) -> Result<(), EngineError>;
     /// 获取代理实例列表。
     fn list(&self) -> Result<Vec<ProxyRuntime>, EngineError>;
     /// 关闭全部代理实例。
-    fn close_all(&self, operation_id: Option<&str>) -> Result<(), EngineError>;
+    fn close_all(&self) -> Result<(), EngineError>;
 }
 
 /// 内置代理后端（当前手写实现）。
@@ -71,21 +73,16 @@ impl ProxyBackend for BuiltinProxyBackend {
         &self,
         mut spec: ProxySpec,
         on_event: EventCallback,
-        operation_id: Option<&str>,
     ) -> Result<ProxyRuntime, EngineError> {
         let started = Instant::now();
         spec.bind_host = normalize_bind_host(&spec.bind_host);
         let request_key = format!("{}:{}", spec.bind_host, spec.bind_port);
-        log_event!(
-            LogLevel::Debug,
-            "proxy.create.started",
-            operation_id,
-            json!({
-                "protocol": spec.protocol,
-                "bindHost": spec.bind_host,
-                "bindPort": spec.bind_port,
-                "authEnabled": spec.auth.is_some(),
-            }),
+        log_line!(
+            Debug,
+            "proxy",
+            "Starting {} proxy on {}",
+            protocol_name(spec.protocol),
+            endpoint(&spec.bind_host, spec.bind_port)
         );
         {
             let mut proxies = self.proxies.lock().unwrap();
@@ -113,20 +110,11 @@ impl ProxyBackend for BuiltinProxyBackend {
                 current_key == request_key
             });
             if conflict {
-                log_event!(
-                    LogLevel::Warn,
-                    "proxy.create.failed",
-                    operation_id,
-                    json!({
-                        "error": {
-                            "code": PROXY_BIND_CONFLICT_CODE,
-                            "message": "Proxy listener address already exists",
-                            "detail": request_key.clone(),
-                        },
-                        "bindHost": spec.bind_host,
-                        "bindPort": spec.bind_port,
-                        "durationMs": started.elapsed().as_millis(),
-                    }),
+                log_line!(
+                    Warn,
+                    "proxy",
+                    "Cannot start proxy on {}: Address already in use",
+                    endpoint(&spec.bind_host, spec.bind_port)
                 );
                 return Err(EngineError::with_detail(
                     PROXY_BIND_CONFLICT_CODE,
@@ -139,43 +127,28 @@ impl ProxyBackend for BuiltinProxyBackend {
         let protocol = spec.protocol;
         let bind_host = spec.bind_host.clone();
         let bind_port = spec.bind_port;
-        let handle = match self
-            .runtime
-            .block_on(open_proxy(spec, on_event, operation_id))
-        {
+        let handle = match self.runtime.block_on(open_proxy(spec, on_event)) {
             Ok(handle) => handle,
             Err(error) => {
-                log_event!(
-                    LogLevel::Warn,
-                    "proxy.create.failed",
-                    operation_id,
-                    json!({
-                        "protocol": protocol,
-                        "bindHost": bind_host,
-                        "bindPort": bind_port,
-                        "durationMs": started.elapsed().as_millis(),
-                        "error": {
-                            "code": error.code.clone(),
-                            "message": "Proxy creation failed",
-                            "detail": error.details.clone().unwrap_or(error.message.clone()),
-                        },
-                    }),
+                log_line!(
+                    Warn,
+                    "proxy",
+                    "Failed to start {} proxy on {}{}",
+                    protocol_name(protocol),
+                    endpoint(&bind_host, bind_port),
+                    error.log_cause()
                 );
                 return Err(error);
             }
         };
         let snapshot = self.runtime.block_on(handle.snapshot());
-        log_event!(
-            LogLevel::Info,
-            "proxy.create.succeeded",
-            operation_id,
-            json!({
-                "proxyId": snapshot.proxy_id,
-                "protocol": snapshot.protocol,
-                "bindHost": snapshot.bind_host,
-                "bindPort": snapshot.bind_port,
-                "durationMs": started.elapsed().as_millis(),
-            }),
+        log_line!(
+            Info,
+            "proxy",
+            "{} proxy started on {} (duration={})",
+            protocol_name(snapshot.protocol),
+            endpoint(&snapshot.bind_host, snapshot.bind_port),
+            duration(started.elapsed())
         );
         self.proxies
             .lock()
@@ -184,67 +157,46 @@ impl ProxyBackend for BuiltinProxyBackend {
         Ok(snapshot)
     }
 
-    fn close(&self, proxy_id: &str, operation_id: Option<&str>) -> Result<(), EngineError> {
+    fn close(&self, proxy_id: &str) -> Result<(), EngineError> {
         let started = Instant::now();
-        log_event!(
-            LogLevel::Debug,
-            "proxy.close.started",
-            operation_id,
-            json!({
-                "proxyId": proxy_id,
-            }),
-        );
+        log_line!(Debug, "proxy", "Stopping proxy");
         let handle = match self.proxies.lock().unwrap().remove(proxy_id) {
             Some(handle) => handle,
             None => {
                 let error = EngineError::new(PROXY_NOT_FOUND_CODE, "Proxy instance not found");
-                log_event!(
-                    LogLevel::Warn,
-                    "proxy.close.failed",
-                    operation_id,
-                    json!({
-                        "proxyId": proxy_id,
-                        "durationMs": started.elapsed().as_millis(),
-                        "error": {
-                            "code": error.code.clone(),
-                            "message": "Proxy closure failed",
-                            "detail": error.message.clone(),
-                        },
-                    }),
+                log_line!(
+                    Warn,
+                    "proxy",
+                    "Failed to stop proxy{} (duration={})",
+                    error.log_cause(),
+                    duration(started.elapsed())
                 );
                 return Err(error);
             }
         };
+        let snapshot = self.runtime.block_on(handle.snapshot());
         close_proxy(&handle);
         if !self.wait_stopped(&handle) {
             let error = EngineError::new(
                 PROXY_SHUTDOWN_TIMEOUT_CODE,
                 "Proxy instance shutdown timed out",
             );
-            log_event!(
-                LogLevel::Warn,
-                "proxy.close.failed",
-                operation_id,
-                json!({
-                    "proxyId": proxy_id,
-                    "durationMs": started.elapsed().as_millis(),
-                    "error": {
-                        "code": error.code.clone(),
-                        "message": "Proxy closure failed",
-                        "detail": error.message.clone(),
-                    },
-                }),
+            log_line!(
+                Warn,
+                "proxy",
+                "Failed to stop proxy{} (duration={})",
+                error.log_cause(),
+                duration(started.elapsed())
             );
             return Err(error);
         }
-        log_event!(
-            LogLevel::Info,
-            "proxy.close.succeeded",
-            operation_id,
-            json!({
-                "proxyId": proxy_id,
-                "durationMs": started.elapsed().as_millis(),
-            }),
+        log_line!(
+            Info,
+            "proxy",
+            "{} proxy stopped on {} (duration={})",
+            protocol_name(snapshot.protocol),
+            endpoint(&snapshot.bind_host, snapshot.bind_port),
+            duration(started.elapsed())
         );
         Ok(())
     }
@@ -261,7 +213,7 @@ impl ProxyBackend for BuiltinProxyBackend {
         Ok(list)
     }
 
-    fn close_all(&self, operation_id: Option<&str>) -> Result<(), EngineError> {
+    fn close_all(&self) -> Result<(), EngineError> {
         let started = Instant::now();
         let handles = self
             .proxies
@@ -269,13 +221,11 @@ impl ProxyBackend for BuiltinProxyBackend {
             .unwrap()
             .drain()
             .collect::<HashMap<String, ProxyHandle>>();
-        log_event!(
-            LogLevel::Debug,
-            "proxy.close.all.started",
-            operation_id,
-            json!({
-                "count": handles.len(),
-            }),
+        log_line!(
+            Debug,
+            "proxy",
+            "Stopping all proxies (count={})",
+            handles.len()
         );
         handles.values().for_each(|handle| {
             handle.close();
@@ -286,30 +236,22 @@ impl ProxyBackend for BuiltinProxyBackend {
                 PROXY_SHUTDOWN_TIMEOUT_CODE,
                 "Timed out while closing proxy instances",
             );
-            log_event!(
-                LogLevel::Warn,
-                "proxy.close.all.failed",
-                operation_id,
-                json!({
-                    "count": handles.len(),
-                    "durationMs": started.elapsed().as_millis(),
-                    "error": {
-                        "code": error.code.clone(),
-                        "message": "Closing all proxy instances failed",
-                        "detail": error.message.clone(),
-                    },
-                }),
+            log_line!(
+                Warn,
+                "proxy",
+                "Failed to stop all proxies{} (count={}, duration={})",
+                error.log_cause(),
+                handles.len(),
+                duration(started.elapsed())
             );
             return Err(error);
         }
-        log_event!(
-            LogLevel::Info,
-            "proxy.close.all.succeeded",
-            operation_id,
-            json!({
-                "count": handles.len(),
-                "durationMs": started.elapsed().as_millis(),
-            }),
+        log_line!(
+            Info,
+            "proxy",
+            "All proxies stopped (count={}, duration={})",
+            handles.len(),
+            duration(started.elapsed())
         );
         Ok(())
     }

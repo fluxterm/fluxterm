@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use regex::Regex;
 use russh::client;
-use serde_json::json;
 use tokio::{sync::watch, time::timeout};
 
 use crate::auth::{AuthPurpose, authenticate};
@@ -20,7 +19,7 @@ use crate::types::{
     ResourceMonitorStatus, ResourceMonitorUnsupportedReason, SessionResourceSnapshot,
 };
 use crate::util::now_epoch;
-use fluxterm_logging::{LogLevel, log_event};
+use fluxterm_logging::{host, log_line};
 
 const REMOTE_RESOURCE_COMMAND: &str = "cat /proc/stat 2>/dev/null; printf '\\n'; cat /proc/meminfo 2>/dev/null; printf '\\n'; cat /proc/uptime 2>/dev/null";
 const INITIAL_RESOURCE_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
@@ -55,7 +54,6 @@ impl CpuCounters {
 pub struct SshResourceMonitorRequest {
     pub session_id: String,
     pub profile: HostProfile,
-    pub operation_id: String,
     pub expected_host_key: Option<ExpectedHostKey>,
     pub jump_spec: JumpHostSpec,
     pub interval_sec: u64,
@@ -70,24 +68,17 @@ pub async fn run_ssh_resource_monitor(
     let SshResourceMonitorRequest {
         session_id,
         profile,
-        operation_id,
         expected_host_key,
         jump_spec,
         interval_sec,
         mut stop_rx,
         on_event,
     } = request;
-    log_event!(
-        LogLevel::Debug,
-        "resource.monitor.ssh.started",
-        Some(&operation_id),
-        json!({
-            "sessionId": session_id.clone(),
-            "profileId": profile.id.clone(),
-            "host": profile.host.clone(),
-            "user": profile.username.clone(),
-            "connectionPurpose": "resourceMonitor",
-        }),
+    log_line!(
+        Debug,
+        "monitor",
+        "Starting resource monitor for {}",
+        host(&profile.host)
     );
     let handler = match expected_host_key {
         Some(expected) => ClientHandler::with_expected(expected),
@@ -95,7 +86,7 @@ pub async fn run_ssh_resource_monitor(
     };
     let connection = timeout(
         Duration::from_secs(SSH_RESOURCE_MONITOR_CONNECT_TIMEOUT_SECS),
-        connect_ssh_client(&profile, None, &jump_spec, handler, Some(&operation_id)),
+        connect_ssh_client(&profile, None, &jump_spec, handler),
     )
     .await
     .map_err(|err| {
@@ -114,13 +105,7 @@ pub async fn run_ssh_resource_monitor(
     })?;
     let mut session = connection.handle;
 
-    authenticate(
-        &mut session,
-        &profile,
-        AuthPurpose::ResourceMonitor,
-        Some(&operation_id),
-    )
-    .await?;
+    authenticate(&mut session, &profile, AuthPurpose::ResourceMonitor).await?;
 
     let baseline_output = exec_remote_resource_command(&session).await?;
     let baseline_cpu = parse_cpu_counters(&baseline_output)?;
@@ -137,17 +122,11 @@ pub async fn run_ssh_resource_monitor(
     if *stop_rx.borrow() {
         return Ok(());
     }
-    log_event!(
-        LogLevel::Info,
-        "resource.monitor.ssh.ready",
-        Some(&operation_id),
-        json!({
-            "sessionId": session_id.clone(),
-            "profileId": profile.id.clone(),
-            "host": profile.host.clone(),
-            "user": profile.username.clone(),
-            "connectionPurpose": "resourceMonitor",
-        }),
+    log_line!(
+        Info,
+        "monitor",
+        "Resource monitor started for {}",
+        host(&profile.host)
     );
     on_event(EngineEvent::SessionResource(snapshot));
 
@@ -166,6 +145,9 @@ pub async fn run_ssh_resource_monitor(
             _ = ticker.tick() => {
                 match sample_linux_resource_snapshot(&session_id, &session, previous_cpu).await {
                     Ok((snapshot, current_cpu)) => {
+                        if sample_failure_active {
+                            log_line!(Info, "monitor", "Resource sampling resumed for {}", host(&profile.host));
+                        }
                         sample_failure_active = false;
                         previous_cpu = current_cpu;
                         on_event(EngineEvent::SessionResource(snapshot));
@@ -188,19 +170,7 @@ pub async fn run_ssh_resource_monitor(
                     Err(error) => {
                         if !sample_failure_active {
                             sample_failure_active = true;
-                            log_event!(
-                                LogLevel::Debug,
-                                "resource.monitor.ssh.sample.failed",
-                                Some(&operation_id),
-                                json!({
-                                    "sessionId": session_id,
-                                    "error": {
-                                        "code": error.code,
-                                        "message": error.message,
-                                        "detail": error.details,
-                                    }
-                                }),
-                            );
+                            log_line!(Warn, "monitor", "Failed to sample resources on {}{}", host(&profile.host), error.log_cause());
                         }
                     }
                 }
