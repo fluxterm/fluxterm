@@ -1661,7 +1661,6 @@ dependencies = [
  "fluxterm-engine",
  "fluxterm-logging",
  "fluxterm-openai",
- "fluxterm-performance-telemetry",
  "futures-util",
  "log",
  "parking_lot",
@@ -1702,7 +1701,6 @@ dependencies = [
  "base64 0.22.1",
  "encoding_rs",
  "fluxterm-logging",
- "fluxterm-performance-telemetry",
  "futures-util",
  "log",
  "regex",
@@ -1732,26 +1730,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "fluxterm-performance-telemetry"
-version = "0.12.1"
-dependencies = [
- "fluxterm-pulse-protocol",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "fluxterm-pulse-protocol"
-version = "0.2.0"
-source = "git+https://github.com/fluxterm/fluxterm-pulse-protocol.git?tag=0.2.0#e39c5040ef011d574e7071720e2f53124bf22e7e"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "uuid",
 ]
 
 [[package]]

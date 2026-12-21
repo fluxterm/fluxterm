@@ -10,8 +10,6 @@ pub mod credential_store;
 pub mod events;
 pub mod local_fs;
 pub mod local_shell;
-#[cfg(feature = "performance-telemetry")]
-pub mod performance_telemetry;
 pub mod profile_secrets;
 pub mod remote_edit;
 pub mod resource_monitor;
@@ -30,8 +28,6 @@ use std::sync::Arc;
 
 use fluxterm_engine::Engine;
 use fluxterm_logging::log_line;
-#[cfg(feature = "performance-telemetry")]
-use fluxterm_performance_telemetry::install_global_sink;
 use log::LevelFilter;
 use tauri::Manager;
 use tauri_plugin_log::{Target, TargetKind};
@@ -90,10 +86,6 @@ use crate::commands::tunnel::{
     ssh_tunnel_close, ssh_tunnel_close_all, ssh_tunnel_list, ssh_tunnel_open,
 };
 use crate::local_shell::LocalShellState;
-#[cfg(feature = "performance-telemetry")]
-use crate::performance_telemetry::{
-    ConfigLoadResult, PerformanceTelemetryService, load_config, performance_telemetry_status_get,
-};
 use crate::remote_edit::RemoteEditState;
 use crate::resource_monitor::ResourceMonitorState;
 use crate::state::{EngineState, SecurityState, SerialState};
@@ -165,35 +157,6 @@ pub fn run() {
         app.manage(config_directory_state);
         crate::backup::restore::apply_pending(app.handle())?;
         crate::security_initialization::initialize_security_storage(app.handle())?;
-        #[cfg(feature = "performance-telemetry")]
-        {
-            let service = match load_config(app.handle()) {
-                ConfigLoadResult::Disabled => PerformanceTelemetryService::disabled(),
-                ConfigLoadResult::Invalid(error) => {
-                    error.log();
-                    PerformanceTelemetryService::disabled()
-                }
-                ConfigLoadResult::Enabled(config) => {
-                    match performance_telemetry::load_device_identity(app.handle()) {
-                        Ok(device) => match PerformanceTelemetryService::start(config, device) {
-                            Ok(service) => service,
-                            Err(error) => {
-                                error.log();
-                                PerformanceTelemetryService::disabled()
-                            }
-                        },
-                        Err(error) => {
-                            error.log();
-                            PerformanceTelemetryService::disabled()
-                        }
-                    }
-                }
-            };
-            if let Some(sink) = service.sink() {
-                let _ = install_global_sink(sink);
-            }
-            app.manage(service);
-        }
         Ok(())
     });
     let builder = builder
@@ -347,8 +310,6 @@ pub fn run() {
             remote_edit_list,
             remote_edit_confirm_upload,
             remote_edit_dismiss_pending,
-            #[cfg(feature = "performance-telemetry")]
-            performance_telemetry_status_get,
         ]);
 
     let app = builder
@@ -357,12 +318,5 @@ pub fn run() {
     if invalid_log_level {
         log_line!(Warn, "config", "Invalid log level, using INFO");
     }
-    app.run(|_app, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
-            #[cfg(feature = "performance-telemetry")]
-            if let Some(service) = _app.try_state::<Arc<PerformanceTelemetryService>>() {
-                service.shutdown();
-            }
-        }
-    });
+    app.run(|_, _| {});
 }

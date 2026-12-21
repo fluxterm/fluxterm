@@ -34,8 +34,8 @@ use uuid::Uuid;
 use crate::auth::{AuthPurpose, authenticate};
 use crate::error::EngineError;
 use crate::sftp::{
-    SftpConnectionIdentity, next_transfer_id, sftp_download, sftp_download_dir, sftp_home,
-    sftp_list, sftp_mkdir, sftp_remove, sftp_rename, sftp_resolve_path, sftp_stat, sftp_upload,
+    SftpTransferIdentity, next_transfer_id, sftp_download, sftp_download_dir, sftp_home, sftp_list,
+    sftp_mkdir, sftp_remove, sftp_rename, sftp_resolve_path, sftp_stat, sftp_upload,
     sftp_upload_paths,
 };
 use crate::ssh_transport::{JumpHostSpec, connect_ssh_client};
@@ -1094,7 +1094,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
-                        let target_port = profile.port;
                         let on_event = Arc::clone(&on_event);
                         let transfer_cancellations = Arc::clone(&transfer_cancellations);
                         tokio::spawn(async move {
@@ -1104,10 +1103,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let started = Instant::now();
                             let result = sftp_upload(
                                 &guard,
-                                SftpConnectionIdentity {
+                                SftpTransferIdentity {
                                     session_id: &session_id,
-                                    target_host: &target_host,
-                                    target_port,
                                     transfer_id: &transfer_id,
                                 },
                                 &local_path,
@@ -1131,7 +1128,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
-                        let target_port = profile.port;
                         let on_event = Arc::clone(&on_event);
                         let transfer_cancellations = Arc::clone(&transfer_cancellations);
                         tokio::spawn(async move {
@@ -1141,10 +1137,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let started = Instant::now();
                             let result = sftp_upload_paths(
                                 &guard,
-                                SftpConnectionIdentity {
+                                SftpTransferIdentity {
                                     session_id: &session_id,
-                                    target_host: &target_host,
-                                    target_port,
                                     transfer_id: &transfer_id,
                                 },
                                 &local_paths,
@@ -1168,7 +1162,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
-                        let target_port = profile.port;
                         let on_event = Arc::clone(&on_event);
                         let transfer_cancellations = Arc::clone(&transfer_cancellations);
                         tokio::spawn(async move {
@@ -1178,10 +1171,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let started = Instant::now();
                             let result = sftp_download(
                                 &guard,
-                                SftpConnectionIdentity {
+                                SftpTransferIdentity {
                                     session_id: &session_id,
-                                    target_host: &target_host,
-                                    target_port,
                                     transfer_id: &transfer_id,
                                 },
                                 &remote_path,
@@ -1205,7 +1196,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
-                        let target_port = profile.port;
                         let on_event = Arc::clone(&on_event);
                         let transfer_cancellations = Arc::clone(&transfer_cancellations);
                         tokio::spawn(async move {
@@ -1215,10 +1205,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let started = Instant::now();
                             let result = sftp_download_dir(
                                 &guard,
-                                SftpConnectionIdentity {
+                                SftpTransferIdentity {
                                     session_id: &session_id,
-                                    target_host: &target_host,
-                                    target_port,
                                     transfer_id: &transfer_id,
                                 },
                                 &remote_path,

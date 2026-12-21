@@ -6,20 +6,6 @@ const failures = [];
 const sourceRoots = ["src", "src-tauri", "crates"];
 const textExtensions = new Set([".rs", ".ts", ".tsx", ".js", ".mjs"]);
 const ignoredDirs = new Set([".git", "node_modules", "dist", "target"]);
-const legacyApiNames = [
-  ["Telemetry", "Level"].join(""),
-  ["log", "Telemetry"].join(""),
-  ["log_", "telemetry"].join(""),
-  ["fluxterm_", "telemetry"].join(""),
-];
-const legacyModuleNames = [
-  ["fluxterm-", "telemetry"].join(""),
-  ["shared/logging/", "telemetry"].join(""),
-];
-const legacyApiPattern = new RegExp(
-  `\\b(?:${legacyApiNames.join("|")})\\b|${legacyModuleNames.join("|")}`,
-  "u",
-);
 const directConsolePattern = /\bconsole\.(?:log|debug|info|warn|error)\s*\(/gu;
 // 检查日志实参和格式串插值，避免将业务原文或连续指标直接输出。
 const sensitive =
@@ -98,7 +84,7 @@ function checkSource(path) {
   const name = rel(path);
   const text = readFileSync(path, "utf8");
   const rust = name.endsWith(".rs");
-  if (legacyApiPattern.test(text) || /\blog_event!\s*\(/u.test(text)) {
+  if (/\blog_event!\s*\(/u.test(text)) {
     fail(name, 0, "legacy logging API is forbidden");
   }
   if (rust) {
@@ -151,7 +137,7 @@ function checkSource(path) {
       fail(name, line, "unsafe log argument");
     }
     if (metrics.test(call.text))
-      fail(name, line, "use the independent performance telemetry API");
+      fail(name, line, "runtime logs must not contain continuous performance metrics");
   }
 }
 

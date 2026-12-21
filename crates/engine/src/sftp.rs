@@ -7,7 +7,7 @@
 //! - 聚合器统一汇报 job 级进度与最终状态
 //!
 //! 传输终态统一由会话层合并任务结果与进度后记录。此处只记录内部阶段与独立文件操作，
-//! 不输出路径和文件名。窗口统计及吞吐量由可选的性能遥测独立采集。
+//! 不输出路径和文件名。
 const SFTP_DOWNLOAD_FAILED_CODE: &str = "sftp_download_failed";
 const SFTP_INIT_FAILED_CODE: &str = "sftp_init_failed";
 const SFTP_LIST_FAILED_CODE: &str = "sftp_list_failed";
@@ -42,23 +42,11 @@ use crate::types::{
     SftpTransferKind, SftpTransferStatus,
 };
 use fluxterm_logging::{duration, log_line};
-#[cfg(feature = "performance-telemetry")]
-use fluxterm_performance_telemetry::{
-    HistogramAccumulator, MetricBatch, MetricUnit, MetricWindow, PerformanceDomain, RecordOutcome,
-    StreamCorrelation, StreamDescriptor, StreamKind, StreamOutcome, StreamParameter, StreamTarget,
-    close_stream as close_performance_stream, collection_interval_ms, counter_metric,
-    create_stream_descriptor, definition as metric_definition, gauge_metric, histogram_metric,
-    open_stream as open_performance_stream, record_batch as record_performance_batch, unix_time_ms,
-};
 
-/// SFTP 性能流使用的远程连接与业务任务身份。
+/// 关联会话与传输任务，供进度回调和取消操作使用。
 #[derive(Clone, Copy)]
-pub(crate) struct SftpConnectionIdentity<'a> {
+pub(crate) struct SftpTransferIdentity<'a> {
     pub(crate) session_id: &'a str,
-    #[cfg_attr(not(feature = "performance-telemetry"), allow(dead_code))]
-    pub(crate) target_host: &'a str,
-    #[cfg_attr(not(feature = "performance-telemetry"), allow(dead_code))]
-    pub(crate) target_port: u16,
     pub(crate) transfer_id: &'a str,
 }
 
@@ -126,16 +114,6 @@ impl UploadJobKind {
             Self::Directory | Self::Batch => BATCH_WORKER_COUNT,
         }
     }
-
-    /// 转换为性能遥测使用的流类型。
-    #[cfg(feature = "performance-telemetry")]
-    const fn stream_kind(self) -> StreamKind {
-        match self {
-            Self::File => StreamKind::SftpUploadFile,
-            Self::Directory => StreamKind::SftpUploadDirectory,
-            Self::Batch => StreamKind::SftpUploadBatch,
-        }
-    }
 }
 
 /// 目录下载流水线任务。
@@ -164,28 +142,8 @@ struct DownloadReadFollowUp {
     len: u32,
 }
 
-/// 文件流水线向任务级进度与遥测聚合器报告的事件。
-enum FilePipelineEvent {
-    /// 已经成功写入目标的文件级累计字节。
-    Progress(u64),
-    /// 一个原始 SFTP 请求已进入在途状态。
-    #[cfg(feature = "performance-telemetry")]
-    RequestStarted,
-    /// 一个原始 SFTP 请求完成。
-    #[cfg(feature = "performance-telemetry")]
-    RequestFinished { duration_ms: f64 },
-    /// 一组未正常返回的请求已被终止。
-    #[cfg(feature = "performance-telemetry")]
-    RequestsDiscarded(usize),
-    /// 乱序待写队列新增分块。
-    #[cfg(feature = "performance-telemetry")]
-    PendingChunksAdded(usize),
-    /// 乱序待写队列移除分块。
-    #[cfg(feature = "performance-telemetry")]
-    PendingChunksRemoved(usize),
-}
-
 /// 批量传输进度聚合状态。
+#[derive(Clone)]
 struct PipelineProgressState {
     transferred: u64,
     total_bytes: Option<u64>,
@@ -193,23 +151,6 @@ struct PipelineProgressState {
     total_items: u64,
     failed_items: u64,
     status: SftpTransferStatus,
-    #[cfg(feature = "performance-telemetry")]
-    telemetry: Option<SftpPerformanceStream>,
-}
-
-impl Clone for PipelineProgressState {
-    fn clone(&self) -> Self {
-        Self {
-            transferred: self.transferred,
-            total_bytes: self.total_bytes,
-            completed_items: self.completed_items,
-            total_items: self.total_items,
-            failed_items: self.failed_items,
-            status: self.status,
-            #[cfg(feature = "performance-telemetry")]
-            telemetry: None,
-        }
-    }
 }
 
 /// 批量传输进度发射上下文。
@@ -242,298 +183,6 @@ const DEFAULT_UPLOAD_CHUNK_SIZE: usize = 128 * 1024;
 const MAX_UPLOAD_CHUNK_SIZE: usize = 256 * 1024;
 /// 单文件下载分块并发读窗口。
 const DOWNLOAD_READ_WINDOW: usize = 8;
-
-/// 单次 SFTP 传输的本地窗口累加器。
-///
-/// 禁用时不创建该对象；启用后只在现有进度更新点累加数字，每个配置窗口提交一次。
-#[cfg(feature = "performance-telemetry")]
-struct SftpPerformanceStream {
-    descriptor: StreamDescriptor,
-    interval: Duration,
-    started_at: Instant,
-    window_started_at: Instant,
-    window_started_unix_ms: u64,
-    window_bytes: u64,
-    window_requests: u64,
-    current_in_flight: u64,
-    current_pending_chunks: u64,
-    max_in_flight: u64,
-    max_pending_chunks: u64,
-    request_durations: HistogramAccumulator,
-    scan_duration_ms: Option<f64>,
-    closed: bool,
-}
-
-#[cfg(feature = "performance-telemetry")]
-impl SftpPerformanceStream {
-    /// 尝试打开匿名 SFTP 性能流。
-    fn open(
-        kind: StreamKind,
-        identity: &SftpConnectionIdentity<'_>,
-        chunk_size: u64,
-        request_window: u64,
-        worker_count: u64,
-    ) -> Option<Self> {
-        let interval_ms = collection_interval_ms(PerformanceDomain::Sftp)?;
-        let descriptor = create_stream_descriptor(
-            kind,
-            unix_time_ms(),
-            BTreeMap::from([
-                (
-                    "chunkSizeBytes".into(),
-                    StreamParameter::Unsigned(chunk_size),
-                ),
-                (
-                    "requestWindow".into(),
-                    StreamParameter::Unsigned(request_window),
-                ),
-                (
-                    "workerCount".into(),
-                    StreamParameter::Unsigned(worker_count),
-                ),
-            ]),
-            StreamTarget {
-                host: identity.target_host.to_string(),
-                port: identity.target_port,
-            },
-            StreamCorrelation {
-                session_id: identity.session_id.to_string(),
-                transfer_id: Some(identity.transfer_id.to_string()),
-            },
-        );
-        if open_performance_stream(descriptor.clone()) != RecordOutcome::Accepted {
-            return None;
-        }
-        Some(Self {
-            descriptor,
-            interval: Duration::from_millis(interval_ms),
-            started_at: Instant::now(),
-            window_started_at: Instant::now(),
-            window_started_unix_ms: unix_time_ms(),
-            window_bytes: 0,
-            window_requests: 0,
-            current_in_flight: 0,
-            current_pending_chunks: 0,
-            max_in_flight: 0,
-            max_pending_chunks: 0,
-            request_durations: HistogramAccumulator::new(
-                metric_definition("fluxterm.sftp.request.duration")
-                    .expect("SFTP request duration metric must exist")
-                    .histogram_bounds,
-            ),
-            scan_duration_ms: None,
-            closed: false,
-        })
-    }
-
-    /// 记录批量任务扫描阶段耗时。
-    fn record_scan_duration(&mut self, duration: Duration) {
-        self.scan_duration_ms = Some(duration.as_secs_f64() * 1000.0);
-    }
-
-    /// 累加已经成功写入目标的传输字节。
-    fn observe_bytes(&mut self, bytes: u64) {
-        self.window_bytes = self.window_bytes.saturating_add(bytes);
-        self.flush_window(false);
-    }
-
-    /// 记录一个原始 SFTP 请求进入在途状态。
-    fn request_started(&mut self) {
-        self.current_in_flight = self.current_in_flight.saturating_add(1);
-        self.max_in_flight = self.max_in_flight.max(self.current_in_flight);
-    }
-
-    /// 记录一个原始 SFTP 请求完成及其真实耗时。
-    fn request_finished(&mut self, duration_ms: f64) {
-        self.current_in_flight = self.current_in_flight.saturating_sub(1);
-        self.window_requests = self.window_requests.saturating_add(1);
-        self.request_durations.record(duration_ms);
-        self.flush_window(false);
-    }
-
-    /// 回收未正常返回的在途请求。
-    fn requests_discarded(&mut self, count: usize) {
-        self.current_in_flight = self.current_in_flight.saturating_sub(count as u64);
-    }
-
-    /// 更新乱序待写分块的任务级当前值与高水位。
-    fn pending_chunks_added(&mut self, count: usize) {
-        self.current_pending_chunks = self.current_pending_chunks.saturating_add(count as u64);
-        self.max_pending_chunks = self.max_pending_chunks.max(self.current_pending_chunks);
-    }
-
-    /// 回收已经写入或丢弃的待写分块。
-    fn pending_chunks_removed(&mut self, count: usize) {
-        self.current_pending_chunks = self.current_pending_chunks.saturating_sub(count as u64);
-    }
-
-    /// 发送当前聚合窗口。
-    fn flush_window(&mut self, force: bool) {
-        let elapsed = self.window_started_at.elapsed();
-        if !force && elapsed < self.interval {
-            return;
-        }
-        if self.window_bytes == 0 && self.window_requests == 0 && !force {
-            return;
-        }
-        let duration_ms = u64::try_from(elapsed.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let throughput = self.window_bytes as f64 * 1000.0 / duration_ms as f64;
-        let bytes = counter_metric(
-            "fluxterm.sftp.transfer.bytes",
-            MetricUnit::Byte,
-            self.window_bytes as f64,
-        );
-        let throughput_point = gauge_metric(
-            "fluxterm.sftp.transfer.throughput",
-            MetricUnit::BytePerSecond,
-            throughput,
-        );
-        let requests = counter_metric(
-            "fluxterm.sftp.request.count",
-            MetricUnit::Request,
-            self.window_requests as f64,
-        );
-        let in_flight = gauge_metric(
-            "fluxterm.sftp.request.in_flight.max",
-            MetricUnit::Request,
-            self.max_in_flight as f64,
-        );
-        let mut metrics = vec![bytes, throughput_point, requests, in_flight];
-        if let Some(histogram) = self.request_durations.take() {
-            metrics.push(histogram_metric(
-                "fluxterm.sftp.request.duration",
-                MetricUnit::Millisecond,
-                histogram,
-            ));
-        }
-        if self.max_pending_chunks > 0 {
-            let pending = gauge_metric(
-                "fluxterm.sftp.download.pending_chunks.max",
-                MetricUnit::Chunk,
-                self.max_pending_chunks as f64,
-            );
-            metrics.push(pending);
-        }
-        let _ = record_performance_batch(MetricBatch {
-            stream_id: self.descriptor.id.clone(),
-            window: MetricWindow {
-                started_at_unix_ms: self.window_started_unix_ms,
-                duration_ms,
-            },
-            metrics,
-        });
-        self.window_started_at = Instant::now();
-        self.window_started_unix_ms = unix_time_ms();
-        self.window_bytes = 0;
-        self.window_requests = 0;
-        self.max_in_flight = self.current_in_flight;
-        self.max_pending_chunks = self.current_pending_chunks;
-    }
-
-    /// 提交最终摘要并关闭流。
-    fn finish(
-        &mut self,
-        outcome: StreamOutcome,
-        total_bytes: u64,
-        completed_items: u64,
-        failed_items: u64,
-    ) {
-        if self.closed {
-            return;
-        }
-        self.flush_window(true);
-        let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
-        let mut duration_histogram = HistogramAccumulator::new(
-            metric_definition("fluxterm.sftp.transfer.duration")
-                .expect("registered SFTP duration metric")
-                .histogram_bounds,
-        );
-        duration_histogram.record(elapsed_ms);
-        let mut metrics = Vec::new();
-        if let Some(value) = duration_histogram.take() {
-            metrics.push(histogram_metric(
-                "fluxterm.sftp.transfer.duration",
-                MetricUnit::Millisecond,
-                value,
-            ));
-        }
-        let size = gauge_metric(
-            "fluxterm.sftp.transfer.size",
-            MetricUnit::Byte,
-            total_bytes as f64,
-        );
-        metrics.push(size);
-        let average = if elapsed_ms > 0.0 {
-            total_bytes as f64 * 1000.0 / elapsed_ms
-        } else {
-            0.0
-        };
-        let average_point = gauge_metric(
-            "fluxterm.sftp.transfer.average_throughput",
-            MetricUnit::BytePerSecond,
-            average,
-        );
-        metrics.push(average_point);
-        if completed_items > 0 {
-            let completed = counter_metric(
-                "fluxterm.sftp.item.completed",
-                MetricUnit::Item,
-                completed_items as f64,
-            );
-            metrics.push(completed);
-        }
-        if failed_items > 0 {
-            let failed = counter_metric(
-                "fluxterm.sftp.item.failed",
-                MetricUnit::Item,
-                failed_items as f64,
-            );
-            metrics.push(failed);
-        }
-        if let Some(scan_duration_ms) = self.scan_duration_ms {
-            let mut scan_histogram = HistogramAccumulator::new(
-                metric_definition("fluxterm.sftp.scan.duration")
-                    .expect("registered SFTP scan duration metric")
-                    .histogram_bounds,
-            );
-            scan_histogram.record(scan_duration_ms);
-            if let Some(value) = scan_histogram.take() {
-                metrics.push(histogram_metric(
-                    "fluxterm.sftp.scan.duration",
-                    MetricUnit::Millisecond,
-                    value,
-                ));
-            }
-        }
-        let _ = record_performance_batch(MetricBatch {
-            stream_id: self.descriptor.id.clone(),
-            window: MetricWindow {
-                started_at_unix_ms: self.descriptor.started_at_unix_ms,
-                duration_ms: elapsed_ms.max(1.0) as u64,
-            },
-            metrics,
-        });
-        let _ = close_performance_stream(&self.descriptor.id, outcome, unix_time_ms());
-        self.closed = true;
-    }
-}
-
-#[cfg(feature = "performance-telemetry")]
-impl Drop for SftpPerformanceStream {
-    fn drop(&mut self) {
-        if !self.closed {
-            self.flush_window(true);
-            let _ = close_performance_stream(
-                &self.descriptor.id,
-                StreamOutcome::Failed,
-                unix_time_ms(),
-            );
-            self.closed = true;
-        }
-    }
-}
 
 /// 远端扫描下载任务的上下文。
 struct DownloadScanContext<'a> {
@@ -722,16 +371,15 @@ pub async fn sftp_stat(
 /// 上传本地文件至远端。
 pub(crate) async fn sftp_upload(
     session: &client::Handle<super::session::ClientHandler>,
-    identity: SftpConnectionIdentity<'_>,
+    identity: SftpTransferIdentity<'_>,
     local_path: &str,
     remote_path: &str,
     cancel_flag: &AtomicBool,
     on_event: &EventCallback,
 ) -> Result<(), EngineError> {
-    let SftpConnectionIdentity {
+    let SftpTransferIdentity {
         session_id,
         transfer_id,
-        ..
     } = identity;
     let display_name = file_name_from_path(local_path);
     let item_label = items_label(Some(1));
@@ -780,34 +428,18 @@ pub(crate) async fn sftp_upload(
         })?;
     let handle_id = handle.handle.clone();
     let chunk_size = upload_chunk_size(limits.write_limit);
-    #[cfg(feature = "performance-telemetry")]
-    let mut performance = SftpPerformanceStream::open(
-        StreamKind::SftpUploadFile,
-        &identity,
-        chunk_size as u64,
-        UPLOAD_WRITE_WINDOW as u64,
-        1,
-    );
     let mut buf = vec![0u8; chunk_size];
     let mut offset = 0u64;
     let mut transferred = 0u64;
-    let mut in_flight: JoinSet<Result<(usize, f64), EngineError>> = JoinSet::new();
+    let mut in_flight: JoinSet<Result<usize, EngineError>> = JoinSet::new();
     let max_in_flight = UPLOAD_WRITE_WINDOW;
 
     loop {
         if is_transfer_cancelled(cancel_flag) {
-            #[cfg(feature = "performance-telemetry")]
-            if let Some(performance) = performance.as_mut() {
-                performance.requests_discarded(in_flight.len());
-            }
             in_flight.abort_all();
             let _ = sftp.close(handle_id.clone()).await;
             let _ = sftp.close_session();
             emit_cancelled_progress(on_event, progress_context, transferred);
-            #[cfg(feature = "performance-telemetry")]
-            if let Some(performance) = performance.as_mut() {
-                performance.finish(StreamOutcome::Cancelled, transferred, 0, 0);
-            }
             return Ok(());
         }
         let n = local.read(&mut buf).await.map_err(|err| {
@@ -823,38 +455,17 @@ pub(crate) async fn sftp_upload(
         while in_flight.len() >= max_in_flight {
             if let Some(result) = in_flight.join_next().await {
                 match result {
-                    Ok(Ok(result)) => {
-                        #[cfg(feature = "performance-telemetry")]
-                        let (len, request_duration_ms) = result;
-                        #[cfg(not(feature = "performance-telemetry"))]
-                        let (len, _) = result;
+                    Ok(Ok(len)) => {
                         transferred += len as u64;
-                        #[cfg(feature = "performance-telemetry")]
-                        if let Some(performance) = performance.as_mut() {
-                            performance.request_finished(request_duration_ms);
-                            performance.observe_bytes(len as u64);
-                        }
                         emit_transfer_progress(on_event, progress_context, transferred);
                     }
                     Ok(Err(err)) => {
-                        #[cfg(feature = "performance-telemetry")]
-                        if let Some(performance) = performance.as_mut() {
-                            performance.requests_discarded(in_flight.len() + 1);
-                        }
                         in_flight.abort_all();
                         let _ = sftp.close(handle_id.clone()).await;
                         let _ = sftp.close_session();
-                        #[cfg(feature = "performance-telemetry")]
-                        if let Some(performance) = performance.as_mut() {
-                            performance.finish(StreamOutcome::Failed, transferred, 0, 1);
-                        }
                         return Err(err);
                     }
                     Err(err) => {
-                        #[cfg(feature = "performance-telemetry")]
-                        if let Some(performance) = performance.as_mut() {
-                            performance.requests_discarded(in_flight.len() + 1);
-                        }
                         let err = EngineError::with_detail(
                             SFTP_TRANSFER_FAILED_CODE,
                             "Failed to write file data",
@@ -863,10 +474,6 @@ pub(crate) async fn sftp_upload(
                         in_flight.abort_all();
                         let _ = sftp.close(handle_id.clone()).await;
                         let _ = sftp.close_session();
-                        #[cfg(feature = "performance-telemetry")]
-                        if let Some(performance) = performance.as_mut() {
-                            performance.finish(StreamOutcome::Failed, transferred, 0, 1);
-                        }
                         return Err(err);
                     }
                 }
@@ -877,21 +484,10 @@ pub(crate) async fn sftp_upload(
         let handle = handle_id.clone();
         let write_offset = offset;
         in_flight.spawn(async move {
-            #[cfg(feature = "performance-telemetry")]
-            let request_started = Instant::now();
             session
                 .write(handle, write_offset, data)
                 .await
-                .map(|_| {
-                    #[cfg(feature = "performance-telemetry")]
-                    {
-                        (n, request_started.elapsed().as_secs_f64() * 1000.0)
-                    }
-                    #[cfg(not(feature = "performance-telemetry"))]
-                    {
-                        (n, 0.0)
-                    }
-                })
+                .map(|_| n)
                 .map_err(|err| {
                     EngineError::with_detail(
                         SFTP_TRANSFER_FAILED_CODE,
@@ -900,62 +496,29 @@ pub(crate) async fn sftp_upload(
                     )
                 })
         });
-        #[cfg(feature = "performance-telemetry")]
-        if let Some(performance) = performance.as_mut() {
-            performance.request_started();
-        }
         offset += n as u64;
     }
 
     while let Some(result) = in_flight.join_next().await {
         if is_transfer_cancelled(cancel_flag) {
-            #[cfg(feature = "performance-telemetry")]
-            if let Some(performance) = performance.as_mut() {
-                performance.requests_discarded(in_flight.len() + 1);
-            }
             in_flight.abort_all();
             let _ = sftp.close(handle_id.clone()).await;
             let _ = sftp.close_session();
             emit_cancelled_progress(on_event, progress_context, transferred);
-            #[cfg(feature = "performance-telemetry")]
-            if let Some(performance) = performance.as_mut() {
-                performance.finish(StreamOutcome::Cancelled, transferred, 0, 0);
-            }
             return Ok(());
         }
         match result {
-            Ok(Ok(result)) => {
-                #[cfg(feature = "performance-telemetry")]
-                let (len, request_duration_ms) = result;
-                #[cfg(not(feature = "performance-telemetry"))]
-                let (len, _) = result;
+            Ok(Ok(len)) => {
                 transferred += len as u64;
-                #[cfg(feature = "performance-telemetry")]
-                if let Some(performance) = performance.as_mut() {
-                    performance.request_finished(request_duration_ms);
-                    performance.observe_bytes(len as u64);
-                }
                 emit_transfer_progress(on_event, progress_context, transferred);
             }
             Ok(Err(err)) => {
-                #[cfg(feature = "performance-telemetry")]
-                if let Some(performance) = performance.as_mut() {
-                    performance.requests_discarded(in_flight.len() + 1);
-                }
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
                 let _ = sftp.close_session();
-                #[cfg(feature = "performance-telemetry")]
-                if let Some(performance) = performance.as_mut() {
-                    performance.finish(StreamOutcome::Failed, transferred, 0, 1);
-                }
                 return Err(err);
             }
             Err(err) => {
-                #[cfg(feature = "performance-telemetry")]
-                if let Some(performance) = performance.as_mut() {
-                    performance.requests_discarded(in_flight.len() + 1);
-                }
                 let err = EngineError::with_detail(
                     SFTP_TRANSFER_FAILED_CODE,
                     "Failed to write file data",
@@ -964,10 +527,6 @@ pub(crate) async fn sftp_upload(
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
                 let _ = sftp.close_session();
-                #[cfg(feature = "performance-telemetry")]
-                if let Some(performance) = performance.as_mut() {
-                    performance.finish(StreamOutcome::Failed, transferred, 0, 1);
-                }
                 return Err(err);
             }
         }
@@ -990,10 +549,6 @@ pub(crate) async fn sftp_upload(
         },
         transferred,
     );
-    #[cfg(feature = "performance-telemetry")]
-    if let Some(performance) = performance.as_mut() {
-        performance.finish(StreamOutcome::Succeeded, transferred, 1, 0);
-    }
     Ok(())
 }
 
@@ -1041,16 +596,15 @@ fn classify_upload_roots(roots: &[PathBuf]) -> Result<UploadJobKind, EngineError
 /// 上传一组本地文件或目录到远端目录。
 pub(crate) async fn sftp_upload_paths(
     session: &client::Handle<super::session::ClientHandler>,
-    identity: SftpConnectionIdentity<'_>,
+    identity: SftpTransferIdentity<'_>,
     local_paths: &[String],
     remote_dir: &str,
     cancel_flag: &AtomicBool,
     on_event: &EventCallback,
 ) -> Result<(), EngineError> {
-    let SftpConnectionIdentity {
+    let SftpTransferIdentity {
         session_id,
         transfer_id,
-        ..
     } = identity;
     let local_roots: Vec<PathBuf> = local_paths
         .iter()
@@ -1073,14 +627,6 @@ pub(crate) async fn sftp_upload_paths(
         total_items: 0,
         failed_items: 0,
         status: SftpTransferStatus::Running,
-        #[cfg(feature = "performance-telemetry")]
-        telemetry: SftpPerformanceStream::open(
-            upload_kind.stream_kind(),
-            &identity,
-            upload_chunk_size(None) as u64,
-            (UPLOAD_WRITE_WINDOW * worker_count) as u64,
-            worker_count as u64,
-        ),
     }));
     let emit_context = PipelineEmitContext {
         session_id: session_id.to_string(),
@@ -1121,8 +667,6 @@ pub(crate) async fn sftp_upload_paths(
         ));
     }
 
-    #[cfg(feature = "performance-telemetry")]
-    let scan_started = Instant::now();
     for root in &local_roots {
         if is_transfer_cancelled(cancel_flag) {
             break;
@@ -1142,17 +686,6 @@ pub(crate) async fn sftp_upload_paths(
                 err.log_cause()
             );
             pipeline_discover_failed_item(&state, &emit_context);
-        }
-    }
-    #[cfg(feature = "performance-telemetry")]
-    {
-        if let Some(telemetry) = state
-            .lock()
-            .expect("pipeline progress mutex poisoned")
-            .telemetry
-            .as_mut()
-        {
-            telemetry.record_scan_duration(scan_started.elapsed());
         }
     }
     drop(task_tx);
@@ -1207,7 +740,7 @@ async fn upload_local_file_to_remote(
     local_path: &Path,
     remote_path: &str,
     cancel_flag: &AtomicBool,
-    mut on_event: impl FnMut(FilePipelineEvent),
+    mut on_progress: impl FnMut(u64),
 ) -> Result<u64, EngineError> {
     let mut local = tokio::fs::File::open(local_path).await.map_err(|err| {
         EngineError::with_detail(
@@ -1235,13 +768,11 @@ async fn upload_local_file_to_remote(
     let mut buf = vec![0u8; chunk_size];
     let mut offset = 0u64;
     let mut transferred = 0u64;
-    let mut in_flight: JoinSet<Result<(usize, f64), EngineError>> = JoinSet::new();
+    let mut in_flight: JoinSet<Result<usize, EngineError>> = JoinSet::new();
     let max_in_flight = UPLOAD_WRITE_WINDOW;
 
     loop {
         if is_transfer_cancelled(cancel_flag) {
-            #[cfg(feature = "performance-telemetry")]
-            on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len()));
             in_flight.abort_all();
             let _ = sftp.close(handle_id.clone()).await;
             return Err(transfer_cancelled_error());
@@ -1258,25 +789,16 @@ async fn upload_local_file_to_remote(
         }
         while in_flight.len() >= max_in_flight {
             match in_flight.join_next().await {
-                Some(Ok(Ok(result))) => {
-                    #[cfg(feature = "performance-telemetry")]
-                    on_event(FilePipelineEvent::RequestFinished {
-                        duration_ms: result.1,
-                    });
-                    let len = result.0;
+                Some(Ok(Ok(len))) => {
                     transferred += len as u64;
-                    on_event(FilePipelineEvent::Progress(transferred));
+                    on_progress(transferred);
                 }
                 Some(Ok(Err(err))) => {
-                    #[cfg(feature = "performance-telemetry")]
-                    on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len() + 1));
                     in_flight.abort_all();
                     let _ = sftp.close(handle_id.clone()).await;
                     return Err(err);
                 }
                 Some(Err(err)) => {
-                    #[cfg(feature = "performance-telemetry")]
-                    on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len() + 1));
                     in_flight.abort_all();
                     let _ = sftp.close(handle_id.clone()).await;
                     return Err(EngineError::with_detail(
@@ -1293,21 +815,10 @@ async fn upload_local_file_to_remote(
         let handle = handle_id.clone();
         let write_offset = offset;
         in_flight.spawn(async move {
-            #[cfg(feature = "performance-telemetry")]
-            let request_started = Instant::now();
             session
                 .write(handle, write_offset, data)
                 .await
-                .map(|_| {
-                    #[cfg(feature = "performance-telemetry")]
-                    {
-                        (n, request_started.elapsed().as_secs_f64() * 1000.0)
-                    }
-                    #[cfg(not(feature = "performance-telemetry"))]
-                    {
-                        (n, 0.0)
-                    }
-                })
+                .map(|_| n)
                 .map_err(|err| {
                     EngineError::with_detail(
                         SFTP_TRANSFER_FAILED_CODE,
@@ -1316,39 +827,26 @@ async fn upload_local_file_to_remote(
                     )
                 })
         });
-        #[cfg(feature = "performance-telemetry")]
-        on_event(FilePipelineEvent::RequestStarted);
         offset += n as u64;
     }
 
     while let Some(result) = in_flight.join_next().await {
         if is_transfer_cancelled(cancel_flag) {
-            #[cfg(feature = "performance-telemetry")]
-            on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len() + 1));
             in_flight.abort_all();
             let _ = sftp.close(handle_id.clone()).await;
             return Err(transfer_cancelled_error());
         }
         match result {
-            Ok(Ok(result)) => {
-                #[cfg(feature = "performance-telemetry")]
-                on_event(FilePipelineEvent::RequestFinished {
-                    duration_ms: result.1,
-                });
-                let len = result.0;
+            Ok(Ok(len)) => {
                 transferred += len as u64;
-                on_event(FilePipelineEvent::Progress(transferred));
+                on_progress(transferred);
             }
             Ok(Err(err)) => {
-                #[cfg(feature = "performance-telemetry")]
-                on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len() + 1));
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
                 return Err(err);
             }
             Err(err) => {
-                #[cfg(feature = "performance-telemetry")]
-                on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len() + 1));
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
                 return Err(EngineError::with_detail(
@@ -1735,13 +1233,13 @@ async fn upload_pipeline_worker(
                     &local_path,
                     &remote_path,
                     cancel_flag,
-                    |event| {
-                        pipeline_handle_file_event(
+                    |file_transferred| {
+                        pipeline_update_file_progress(
                             &state,
                             &emit_context,
                             &display_name,
                             &mut last_transferred,
-                            event,
+                            file_transferred,
                         );
                     },
                 )
@@ -1816,13 +1314,13 @@ async fn download_pipeline_worker(
                     &remote_path,
                     &local_path,
                     cancel_flag,
-                    |event| {
-                        pipeline_handle_file_event(
+                    |file_transferred| {
+                        pipeline_update_file_progress(
                             &state,
                             &emit_context,
                             &display_name,
                             &mut last_transferred,
-                            event,
+                            file_transferred,
                         );
                     },
                 )
@@ -1906,16 +1404,15 @@ fn remote_join(base: &str, child: &str) -> String {
 /// 下载远端文件至本地。
 pub(crate) async fn sftp_download(
     session: &client::Handle<super::session::ClientHandler>,
-    identity: SftpConnectionIdentity<'_>,
+    identity: SftpTransferIdentity<'_>,
     remote_path: &str,
     local_path: &str,
     cancel_flag: &AtomicBool,
     on_event: &EventCallback,
 ) -> Result<(), EngineError> {
-    let SftpConnectionIdentity {
+    let SftpTransferIdentity {
         session_id,
         transfer_id,
-        ..
     } = identity;
     let display_name = file_name_from_path(remote_path);
     let item_label = items_label(Some(1));
@@ -1949,16 +1446,6 @@ pub(crate) async fn sftp_download(
         status: SftpTransferStatus::Running,
     };
     emit_transfer_progress(on_event, progress_context, 0);
-    #[cfg(feature = "performance-telemetry")]
-    let chunk_size = download_chunk_size(limits.read_limit);
-    #[cfg(feature = "performance-telemetry")]
-    let mut performance = SftpPerformanceStream::open(
-        StreamKind::SftpDownloadFile,
-        &identity,
-        chunk_size as u64,
-        DOWNLOAD_READ_WINDOW as u64,
-        1,
-    );
     let mut transferred = 0u64;
     let result = download_remote_file_to_local_pipelined(
         &sftp,
@@ -1966,48 +1453,9 @@ pub(crate) async fn sftp_download(
         remote_path,
         &resolved_local_path,
         cancel_flag,
-        |event| match event {
-            FilePipelineEvent::Progress(file_transferred) => {
-                #[cfg(feature = "performance-telemetry")]
-                {
-                    let delta = file_transferred.saturating_sub(transferred);
-                    if let Some(performance) = performance.as_mut() {
-                        performance.observe_bytes(delta);
-                    }
-                }
-                transferred = file_transferred;
-                emit_transfer_progress(on_event, progress_context, transferred);
-            }
-            #[cfg(feature = "performance-telemetry")]
-            FilePipelineEvent::RequestStarted => {
-                if let Some(performance) = performance.as_mut() {
-                    performance.request_started();
-                }
-            }
-            #[cfg(feature = "performance-telemetry")]
-            FilePipelineEvent::RequestFinished { duration_ms } => {
-                if let Some(performance) = performance.as_mut() {
-                    performance.request_finished(duration_ms);
-                }
-            }
-            #[cfg(feature = "performance-telemetry")]
-            FilePipelineEvent::RequestsDiscarded(count) => {
-                if let Some(performance) = performance.as_mut() {
-                    performance.requests_discarded(count);
-                }
-            }
-            #[cfg(feature = "performance-telemetry")]
-            FilePipelineEvent::PendingChunksAdded(count) => {
-                if let Some(performance) = performance.as_mut() {
-                    performance.pending_chunks_added(count);
-                }
-            }
-            #[cfg(feature = "performance-telemetry")]
-            FilePipelineEvent::PendingChunksRemoved(count) => {
-                if let Some(performance) = performance.as_mut() {
-                    performance.pending_chunks_removed(count);
-                }
-            }
+        |file_transferred| {
+            transferred = file_transferred;
+            emit_transfer_progress(on_event, progress_context, transferred);
         },
     )
     .await;
@@ -2023,20 +1471,12 @@ pub(crate) async fn sftp_download(
                 },
                 transferred,
             );
-            #[cfg(feature = "performance-telemetry")]
-            if let Some(performance) = performance.as_mut() {
-                performance.finish(StreamOutcome::Succeeded, transferred, 1, 0);
-            }
             Ok(())
         }
         Err(err) => {
             let _ = tokio::fs::remove_file(&resolved_local_path).await;
             if err.code == "sftp_transfer_cancelled" {
                 emit_cancelled_progress(on_event, progress_context, transferred);
-                #[cfg(feature = "performance-telemetry")]
-                if let Some(performance) = performance.as_mut() {
-                    performance.finish(StreamOutcome::Cancelled, transferred, 0, 0);
-                }
                 return Ok(());
             }
             emit_transfer_progress(
@@ -2048,10 +1488,6 @@ pub(crate) async fn sftp_download(
                 },
                 transferred,
             );
-            #[cfg(feature = "performance-telemetry")]
-            if let Some(performance) = performance.as_mut() {
-                performance.finish(StreamOutcome::Failed, transferred, 0, 1);
-            }
             Err(err)
         }
     }
@@ -2068,16 +1504,15 @@ pub(crate) async fn sftp_download(
 /// - 最终状态由 completed_items 与 failed_items 聚合判定
 pub(crate) async fn sftp_download_dir(
     session: &client::Handle<super::session::ClientHandler>,
-    identity: SftpConnectionIdentity<'_>,
+    identity: SftpTransferIdentity<'_>,
     remote_path: &str,
     local_dir: &str,
     cancel_flag: &AtomicBool,
     on_event: &EventCallback,
 ) -> Result<(), EngineError> {
-    let SftpConnectionIdentity {
+    let SftpTransferIdentity {
         session_id,
         transfer_id,
-        ..
     } = identity;
     let sftp = open_sftp(session).await?;
     let root_name = file_name_from_path(remote_path);
@@ -2089,14 +1524,6 @@ pub(crate) async fn sftp_download_dir(
         total_items: 0,
         failed_items: 0,
         status: SftpTransferStatus::Running,
-        #[cfg(feature = "performance-telemetry")]
-        telemetry: SftpPerformanceStream::open(
-            StreamKind::SftpDownloadDirectory,
-            &identity,
-            256 * 1024,
-            (DOWNLOAD_READ_WINDOW * BATCH_WORKER_COUNT) as u64,
-            BATCH_WORKER_COUNT as u64,
-        ),
     }));
     let emit_context = PipelineEmitContext {
         session_id: session_id.to_string(),
@@ -2153,8 +1580,6 @@ pub(crate) async fn sftp_download_dir(
         emit_context: &emit_context,
         cancel_flag,
     };
-    #[cfg(feature = "performance-telemetry")]
-    let scan_started = Instant::now();
     if let Err(err) = stream_remote_download_tasks(&scan_ctx, "").await {
         log_line!(
             Debug,
@@ -2163,17 +1588,6 @@ pub(crate) async fn sftp_download_dir(
             err.log_cause()
         );
         pipeline_discover_failed_item(&state, &emit_context);
-    }
-    #[cfg(feature = "performance-telemetry")]
-    {
-        if let Some(telemetry) = state
-            .lock()
-            .expect("pipeline progress mutex poisoned")
-            .telemetry
-            .as_mut()
-        {
-            telemetry.record_scan_duration(scan_started.elapsed());
-        }
     }
     drop(task_tx);
     let mut worker_failed = false;
@@ -2386,7 +1800,7 @@ async fn download_remote_file_to_local_pipelined(
     remote_path: &str,
     local_path: &Path,
     cancel_flag: &AtomicBool,
-    mut on_event: impl FnMut(FilePipelineEvent),
+    mut on_progress: impl FnMut(u64),
 ) -> Result<u64, EngineError> {
     let handle = sftp
         .open(
@@ -2421,18 +1835,16 @@ async fn download_remote_file_to_local_pipelined(
     let mut transferred = 0u64;
     let mut eof_responses = 0u64;
     let mut eof = false;
-    let mut in_flight: JoinSet<Result<(DownloadReadChunk, f64), EngineError>> = JoinSet::new();
+    let mut in_flight: JoinSet<Result<DownloadReadChunk, EngineError>> = JoinSet::new();
     let mut pending_chunks = BTreeMap::<u64, Vec<u8>>::new();
     let window_size = DOWNLOAD_READ_WINDOW;
-    let spawn_read = |in_flight: &mut JoinSet<Result<(DownloadReadChunk, f64), EngineError>>,
+    let spawn_read = |in_flight: &mut JoinSet<Result<DownloadReadChunk, EngineError>>,
                       read_offset: u64,
                       read_len: u32| {
         let session = Arc::clone(sftp);
         let handle = handle_id.clone();
         in_flight.spawn(async move {
-            #[cfg(feature = "performance-telemetry")]
-            let request_started = Instant::now();
-            let result = match session.read(handle, read_offset, read_len).await {
+            match session.read(handle, read_offset, read_len).await {
                 Ok(data) => Ok(DownloadReadChunk {
                     offset: read_offset,
                     requested_len: read_len,
@@ -2450,29 +1862,12 @@ async fn download_remote_file_to_local_pipelined(
                     "Unable to read file data",
                     err.to_string(),
                 )),
-            };
-            result.map(|chunk| {
-                #[cfg(feature = "performance-telemetry")]
-                {
-                    (chunk, request_started.elapsed().as_secs_f64() * 1000.0)
-                }
-                #[cfg(not(feature = "performance-telemetry"))]
-                {
-                    (chunk, 0.0)
-                }
-            })
+            }
         });
     };
 
     loop {
         if is_transfer_cancelled(cancel_flag) {
-            #[cfg(feature = "performance-telemetry")]
-            {
-                on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len()));
-                on_event(FilePipelineEvent::PendingChunksRemoved(
-                    pending_chunks.len(),
-                ));
-            }
             in_flight.abort_all();
             let _ = sftp.close(handle_id.clone()).await;
             let _ = tokio::fs::remove_file(local_path).await;
@@ -2482,8 +1877,6 @@ async fn download_remote_file_to_local_pipelined(
             let read_offset = next_offset;
             let read_len = chunk_size as u32;
             spawn_read(&mut in_flight, read_offset, read_len);
-            #[cfg(feature = "performance-telemetry")]
-            on_event(FilePipelineEvent::RequestStarted);
             next_offset += chunk_size as u64;
         }
         if in_flight.is_empty() {
@@ -2494,33 +1887,13 @@ async fn download_remote_file_to_local_pipelined(
             break;
         };
         let chunk = match result {
-            Ok(Ok(result)) => {
-                #[cfg(feature = "performance-telemetry")]
-                on_event(FilePipelineEvent::RequestFinished {
-                    duration_ms: result.1,
-                });
-                result.0
-            }
+            Ok(Ok(chunk)) => chunk,
             Ok(Err(err)) => {
-                #[cfg(feature = "performance-telemetry")]
-                {
-                    on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len() + 1));
-                    on_event(FilePipelineEvent::PendingChunksRemoved(
-                        pending_chunks.len(),
-                    ));
-                }
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
                 return Err(err);
             }
             Err(err) => {
-                #[cfg(feature = "performance-telemetry")]
-                {
-                    on_event(FilePipelineEvent::RequestsDiscarded(in_flight.len() + 1));
-                    on_event(FilePipelineEvent::PendingChunksRemoved(
-                        pending_chunks.len(),
-                    ));
-                }
                 in_flight.abort_all();
                 let _ = sftp.close(handle_id.clone()).await;
                 return Err(EngineError::with_detail(
@@ -2530,25 +1903,13 @@ async fn download_remote_file_to_local_pipelined(
                 ));
             }
         };
-        #[cfg(feature = "performance-telemetry")]
-        let pending_before = pending_chunks.len();
         let follow_up =
             queue_download_read_chunk(chunk, &mut pending_chunks, &mut eof, &mut eof_responses);
-        #[cfg(feature = "performance-telemetry")]
-        if pending_chunks.len() > pending_before {
-            on_event(FilePipelineEvent::PendingChunksAdded(
-                pending_chunks.len() - pending_before,
-            ));
-        }
         if let Some(follow_up) = follow_up {
             spawn_read(&mut in_flight, follow_up.offset, follow_up.len);
-            #[cfg(feature = "performance-telemetry")]
-            on_event(FilePipelineEvent::RequestStarted);
         }
         let chunks =
             drain_contiguous_download_chunks(&mut pending_chunks, &mut expected_write_offset);
-        #[cfg(feature = "performance-telemetry")]
-        on_event(FilePipelineEvent::PendingChunksRemoved(chunks.len()));
         for chunk in chunks {
             local.write_all(&chunk).await.map_err(|err| {
                 EngineError::with_detail(
@@ -2558,15 +1919,11 @@ async fn download_remote_file_to_local_pipelined(
                 )
             })?;
             transferred += chunk.len() as u64;
-            on_event(FilePipelineEvent::Progress(transferred));
+            on_progress(transferred);
         }
     }
 
     if !pending_chunks.is_empty() {
-        #[cfg(feature = "performance-telemetry")]
-        on_event(FilePipelineEvent::PendingChunksRemoved(
-            pending_chunks.len(),
-        ));
         let _ = sftp.close(handle_id.clone()).await;
         let _ = tokio::fs::remove_file(local_path).await;
         return Err(EngineError::with_detail(
@@ -2781,95 +2138,22 @@ fn pipeline_fail_item(
     });
 }
 
-/// 累积传输字节。
-fn pipeline_add_transferred(
-    state: &Arc<Mutex<PipelineProgressState>>,
-    context: &PipelineEmitContext,
-    current_item_name: &str,
-    delta: u64,
-) {
-    if delta == 0 {
-        return;
-    }
-    update_pipeline_state(state, context, Some(current_item_name), |inner| {
-        inner.transferred += delta;
-        #[cfg(feature = "performance-telemetry")]
-        if let Some(telemetry) = inner.telemetry.as_mut() {
-            telemetry.observe_bytes(delta);
-        }
-    });
-}
-
-/// 将文件流水线事件汇总到任务级进度与性能流。
-fn pipeline_handle_file_event(
+/// 将单文件累计进度转换为增量，避免重复计算已写入的字节。
+fn pipeline_update_file_progress(
     state: &Arc<Mutex<PipelineProgressState>>,
     context: &PipelineEmitContext,
     current_item_name: &str,
     last_transferred: &mut u64,
-    event: FilePipelineEvent,
+    file_transferred: u64,
 ) {
-    match event {
-        FilePipelineEvent::Progress(file_transferred) => {
-            let delta = file_transferred.saturating_sub(*last_transferred);
-            *last_transferred = file_transferred;
-            pipeline_add_transferred(state, context, current_item_name, delta);
-        }
-        #[cfg(feature = "performance-telemetry")]
-        FilePipelineEvent::RequestStarted => {
-            if let Some(telemetry) = state
-                .lock()
-                .expect("pipeline progress mutex poisoned")
-                .telemetry
-                .as_mut()
-            {
-                telemetry.request_started();
-            }
-        }
-        #[cfg(feature = "performance-telemetry")]
-        FilePipelineEvent::RequestFinished { duration_ms } => {
-            if let Some(telemetry) = state
-                .lock()
-                .expect("pipeline progress mutex poisoned")
-                .telemetry
-                .as_mut()
-            {
-                telemetry.request_finished(duration_ms);
-            }
-        }
-        #[cfg(feature = "performance-telemetry")]
-        FilePipelineEvent::RequestsDiscarded(count) => {
-            if let Some(telemetry) = state
-                .lock()
-                .expect("pipeline progress mutex poisoned")
-                .telemetry
-                .as_mut()
-            {
-                telemetry.requests_discarded(count);
-            }
-        }
-        #[cfg(feature = "performance-telemetry")]
-        FilePipelineEvent::PendingChunksAdded(count) => {
-            if let Some(telemetry) = state
-                .lock()
-                .expect("pipeline progress mutex poisoned")
-                .telemetry
-                .as_mut()
-            {
-                telemetry.pending_chunks_added(count);
-            }
-        }
-        #[cfg(feature = "performance-telemetry")]
-        FilePipelineEvent::PendingChunksRemoved(count) => {
-            if let Some(telemetry) = state
-                .lock()
-                .expect("pipeline progress mutex poisoned")
-                .telemetry
-                .as_mut()
-            {
-                telemetry.pending_chunks_removed(count);
-            }
-        }
+    let delta = file_transferred.saturating_sub(*last_transferred);
+    if delta == 0 {
+        return;
     }
+    *last_transferred = file_transferred;
+    update_pipeline_state(state, context, Some(current_item_name), |inner| {
+        inner.transferred += delta;
+    });
 }
 
 /// 以最终状态结束流水线任务并发出终态事件。
@@ -2878,28 +2162,7 @@ fn finalize_pipeline_state(
     context: &PipelineEmitContext,
     status: SftpTransferStatus,
 ) {
-    let mut guard = state.lock().expect("pipeline progress mutex poisoned");
-    guard.status = status;
-    let snapshot = guard.clone();
-    #[cfg(feature = "performance-telemetry")]
-    let mut telemetry = guard.telemetry.take();
-    drop(guard);
-    #[cfg(feature = "performance-telemetry")]
-    if let Some(telemetry) = telemetry.as_mut() {
-        let outcome = match status {
-            SftpTransferStatus::Success => StreamOutcome::Succeeded,
-            SftpTransferStatus::PartialSuccess => StreamOutcome::Partial,
-            SftpTransferStatus::Cancelled => StreamOutcome::Cancelled,
-            SftpTransferStatus::Failed | SftpTransferStatus::Running => StreamOutcome::Failed,
-        };
-        telemetry.finish(
-            outcome,
-            snapshot.transferred,
-            snapshot.completed_items,
-            snapshot.failed_items,
-        );
-    }
-    emit_pipeline_progress(context, &snapshot, None);
+    update_pipeline_state(state, context, None, |inner| inner.status = status);
 }
 
 fn relative_path_to_local_path(relative_path: &str) -> PathBuf {
@@ -3189,16 +2452,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use uuid::Uuid;
-    #[cfg(feature = "performance-telemetry")]
-    use {
-        super::SftpPerformanceStream,
-        fluxterm_performance_telemetry::{
-            HistogramAccumulator, StreamCorrelation, StreamKind, StreamTarget,
-            create_stream_descriptor, definition as metric_definition,
-        },
-        std::collections::BTreeMap as TelemetryParameters,
-        std::time::{Duration, Instant},
-    };
 
     fn temporary_test_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("fluxterm-sftp-{name}-{}", Uuid::new_v4()))
@@ -3276,59 +2529,6 @@ mod tests {
             256 * 1024 - 1024
         );
         assert_eq!(upload_chunk_size(Some(512 * 1024)), 256 * 1024);
-    }
-
-    #[cfg(feature = "performance-telemetry")]
-    #[test]
-    fn telemetry_tracks_real_request_and_pending_lifecycle() {
-        let now = Instant::now();
-        let mut telemetry = SftpPerformanceStream {
-            descriptor: create_stream_descriptor(
-                StreamKind::SftpDownloadFile,
-                1,
-                TelemetryParameters::new(),
-                StreamTarget {
-                    host: "server.internal".into(),
-                    port: 22,
-                },
-                StreamCorrelation {
-                    session_id: Uuid::new_v4().to_string(),
-                    transfer_id: Some("transfer-1".into()),
-                },
-            ),
-            interval: Duration::from_secs(3600),
-            started_at: now,
-            window_started_at: now,
-            window_started_unix_ms: 1,
-            window_bytes: 0,
-            window_requests: 0,
-            current_in_flight: 0,
-            current_pending_chunks: 0,
-            max_in_flight: 0,
-            max_pending_chunks: 0,
-            request_durations: HistogramAccumulator::new(
-                metric_definition("fluxterm.sftp.request.duration")
-                    .expect("request duration metric")
-                    .histogram_bounds,
-            ),
-            scan_duration_ms: None,
-            closed: true,
-        };
-
-        telemetry.request_started();
-        telemetry.request_started();
-        telemetry.pending_chunks_added(2);
-        telemetry.request_finished(4.0);
-        telemetry.observe_bytes(128);
-        telemetry.requests_discarded(1);
-        telemetry.pending_chunks_removed(2);
-
-        assert_eq!(telemetry.window_bytes, 128);
-        assert_eq!(telemetry.window_requests, 1);
-        assert_eq!(telemetry.current_in_flight, 0);
-        assert_eq!(telemetry.current_pending_chunks, 0);
-        assert_eq!(telemetry.max_in_flight, 2);
-        assert_eq!(telemetry.max_pending_chunks, 2);
     }
 
     #[test]
@@ -3466,6 +2666,53 @@ mod tests {
         assert!(!pending.is_empty());
     }
 
+    /// 两个文件交错上报时，进度只累加各自新增的字节，终态保留已完成的工作量。
+    #[test]
+    fn pipeline_preserves_interleaved_file_progress() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let context = PipelineEmitContext {
+            session_id: "session".into(),
+            transfer_id: "transfer".into(),
+            op: SftpProgressOp::Upload,
+            kind: SftpTransferKind::Directory,
+            path: "/test".into(),
+            display_name: "test".into(),
+            target_name: None,
+            on_event: Arc::new(move |event| {
+                if let EngineEvent::SftpProgress(progress) = event {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push((progress.transferred, progress.status));
+                }
+            }),
+        };
+        let state = Arc::new(Mutex::new(PipelineProgressState {
+            transferred: 0,
+            total_bytes: Some(100),
+            completed_items: 0,
+            total_items: 2,
+            failed_items: 0,
+            status: SftpTransferStatus::Running,
+        }));
+        let (mut a, mut b) = (0, 0);
+        for (name, bytes) in [("a", 20), ("b", 30), ("a", 20), ("a", 40), ("b", 60)] {
+            let previous = if name == "a" { &mut a } else { &mut b };
+            super::pipeline_update_file_progress(&state, &context, name, previous, bytes);
+        }
+        super::finalize_pipeline_state(&state, &context, SftpTransferStatus::Success);
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [20, 50, 70, 100, 100]
+        );
+        assert!(matches!(
+            events.last(),
+            Some((100, SftpTransferStatus::Success))
+        ));
+    }
+
     #[test]
     fn emit_pipeline_progress_preserves_zero_total_items() {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -3489,8 +2736,6 @@ mod tests {
             total_items: 0,
             failed_items: 0,
             status: SftpTransferStatus::Running,
-            #[cfg(feature = "performance-telemetry")]
-            telemetry: None,
         };
 
         emit_pipeline_progress(&context, &state, None);

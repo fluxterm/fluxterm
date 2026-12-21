@@ -14,13 +14,6 @@ description = "现代化的 Tauri 终端与 SSH/SFTP 桌面应用"
 name = "fluxterm_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
-[features]
-default = []
-performance-telemetry = [
-    "dep:fluxterm-performance-telemetry",
-    "fluxterm-engine/performance-telemetry",
-]
-
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
 
@@ -28,7 +21,6 @@ tauri-build = { version = "2.7.4", features = [] }
 fluxterm-engine = { workspace = true }
 fluxterm-openai = { workspace = true }
 fluxterm-logging = { workspace = true }
-fluxterm-performance-telemetry = { workspace = true, optional = true }
 
 tauri = { version = "2.12.5", features = ["macos-private-api", "protocol-asset", "tray-icon"] }
 tauri-plugin-log = { version = "2.10.1" }
