@@ -13,10 +13,9 @@ import {
 import type { Translate } from "@/i18n";
 import Modal from "@/components/ui/modal/Modal";
 import Button from "@/components/ui/button";
-import type {
-  AppUpdateIndicator,
-  AppUpdaterStatus,
-} from "@/main/hooks/useAppUpdater";
+import type { AppUpdaterState } from "@/main/hooks/useAppUpdater";
+import { formatBytes } from "@/utils/format";
+import type { TranslationKey } from "@/i18n";
 import { getSystemInfo } from "@/shared/tauri/commands";
 import {
   APP_VERSION,
@@ -32,14 +31,25 @@ type AboutModalProps = {
   open: boolean;
   onClose: () => void;
   onOpenDevtools?: () => void;
-  onUpdateAction?: () => Promise<void> | void;
-  updateStatus?: AppUpdaterStatus;
-  hasAvailableUpdate?: boolean;
-  updateIndicator?: AppUpdateIndicator;
-  downloadProgressPercent?: number | null;
-  updateBusy?: boolean;
-  showUpdateAction?: boolean;
+  updater: AppUpdaterState;
   t: Translate;
+};
+
+const labels: Record<AppUpdaterState["status"], TranslationKey> = {
+  idle: "about.checkForUpdates",
+  checking: "about.checkingForUpdates",
+  "up-to-date": "about.upToDate",
+  "check-failed": "about.retryCheck",
+  available: "about.updateNow",
+  downloading: "about.updating",
+  cancelling: "about.cancelling",
+  verifying: "about.verifying",
+  "download-failed": "about.retryDownload",
+  ready: "about.installRestart",
+  installing: "about.installing",
+  "install-failed": "about.retryInstall",
+  restarting: "about.restarting",
+  "restart-failed": "about.retryRestart",
 };
 
 /** 关于弹窗。 */
@@ -47,13 +57,7 @@ export default function AboutModal({
   open,
   onClose,
   onOpenDevtools,
-  onUpdateAction,
-  updateStatus = "idle",
-  hasAvailableUpdate = false,
-  updateIndicator = "none",
-  downloadProgressPercent = null,
-  updateBusy = false,
-  showUpdateAction = true,
+  updater,
   t,
 }: AboutModalProps) {
   const [version, setVersion] = useState(APP_VERSION);
@@ -63,17 +67,17 @@ export default function AboutModal({
   );
   const displayVersion = version.startsWith("v") ? version : `v${version}`;
   const canOpenDevtools = import.meta.env.DEV && !!onOpenDevtools;
-  const actionText =
-    updateStatus === "downloading" &&
-    typeof downloadProgressPercent === "number"
-      ? t("about.updating")
-      : updateStatus === "checking"
-        ? t("about.checkingForUpdates")
-        : updateStatus === "up-to-date"
-          ? t("about.upToDate")
-          : hasAvailableUpdate
-            ? t("about.updateNow")
-            : t("about.checkForUpdates");
+  const { status, progress } = updater;
+  const indicator = status.endsWith("-failed")
+    ? "error"
+    : ["ready", "available", "up-to-date"].includes(status)
+      ? "success"
+      : "none";
+  const progressText = progress?.total
+    ? `${Math.min(99, Math.floor((progress.received * 100) / progress.total))}%`
+    : progress
+      ? formatBytes(progress.received)
+      : null;
   const diagnosticInfo = [
     `${t("about.version")}: ${displayVersion}`,
     `${t("about.hash")}: ${COMMIT_HASH}`,
@@ -127,28 +131,46 @@ export default function AboutModal({
               {t("about.openConsole")}
             </Button>
           )}
-          {showUpdateAction && onUpdateAction && (
+          {status === "download-failed" && (
             <Button
+              data-ui="update-recheck"
               variant="ghost"
-              onClick={() => {
-                void onUpdateAction();
-              }}
-              disabled={updateBusy}
+              onClick={updater.recheck}
             >
-              {typeof downloadProgressPercent === "number" && (
-                <span className="about-update-progress">
-                  {downloadProgressPercent}%
-                </span>
-              )}
-              {updateIndicator !== "none" && (
-                <span
-                  className={`about-update-indicator about-update-indicator--${updateIndicator}`}
-                  aria-hidden="true"
-                />
-              )}
-              {actionText}
+              {t("about.retryCheck")}
             </Button>
           )}
+          {status === "downloading" && (
+            <Button
+              data-ui="update-cancel"
+              variant="ghost"
+              onClick={updater.cancel}
+            >
+              {t("actions.cancel")}
+            </Button>
+          )}
+          <Button
+            data-ui="update-action"
+            variant="ghost"
+            onClick={updater.trigger}
+            disabled={updater.busy}
+          >
+            {progressText && (
+              <span
+                data-slot="update-progress"
+                className="about-update-progress"
+              >
+                {progressText}
+              </span>
+            )}
+            {indicator !== "none" && (
+              <span
+                className={`about-update-indicator about-update-indicator--${indicator}`}
+                aria-hidden="true"
+              />
+            )}
+            {t(labels[status])}
+          </Button>
           <Button
             variant="ghost"
             onClick={() => {

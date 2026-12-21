@@ -3,7 +3,6 @@
   "platforms": ["macOS", "windows", "linux"],
   "windows": ["main", "widget-*", "subapp-*"],
   "permissions": [
-    "updater:default",
     "process:allow-restart",
     "dialog:default",
     "window-state:default",

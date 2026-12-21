@@ -584,18 +584,12 @@ export default function AppShell() {
     },
     [locale, openDialog, t],
   );
-  const appUpdater = useAppUpdater({
-    onToast: ({ level, message }) => {
-      pushToast({ level, message });
-    },
-    upToDateMessage: t("about.updateCheckUpToDateToast"),
-    updateCheckFailedMessage: t("about.updateCheckFailedToast"),
-    restartFailedMessage: t("about.updateRestartFailedToast"),
-  });
+  const appUpdater = useAppUpdater((level, key) =>
+    pushToast({ level, message: t(key) }),
+  );
   const handleCloseAbout = useCallback(() => {
     setAboutOpen(false);
-    appUpdater.resetCheckState();
-  }, [appUpdater]);
+  }, []);
   const setSshConnectingState = useCallback(
     (profileId: string, active: boolean) => {
       setConnectingSshProfiles((prev) => {
@@ -3405,12 +3399,7 @@ export default function AppShell() {
                 open={aboutOpen}
                 onClose={handleCloseAbout}
                 onOpenDevtools={handleOpenDevtools}
-                onUpdateAction={appUpdater.triggerUpdateAction}
-                updateStatus={appUpdater.status}
-                hasAvailableUpdate={appUpdater.hasAvailableUpdate}
-                updateIndicator={appUpdater.indicator}
-                downloadProgressPercent={appUpdater.downloadProgressPercent}
-                updateBusy={appUpdater.isChecking || appUpdater.isDownloading}
+                updater={appUpdater}
                 t={t}
               />
             </Suspense>

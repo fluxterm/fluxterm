@@ -1,37 +1,25 @@
-import {
-  check,
-  type DownloadEvent,
-  type Update,
-} from "@tauri-apps/plugin-updater";
+import { Channel, Resource } from "@tauri-apps/api/core";
+import { invokeTauriCommand } from "@/shared/tauri/commands";
+import type { Progress, UpdateTask } from "./updateFlow";
 
-/** 更新检查结果。 */
-export type UpdateCheckResult = {
-  available: boolean;
-  update: Update | null;
-  version: string | null;
-};
-
-/** 检查是否存在可用更新。 */
-export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
-  const update = await check();
-  if (!update) {
-    return {
-      available: false,
-      update: null,
-      version: null,
-    };
-  }
+/** 安装包留在主窗口的原生资源表中，前端只持有资源编号。 */
+export async function checkForAppUpdate(): Promise<UpdateTask | null> {
+  const rid = await invokeTauriCommand<number | null>("update_check");
+  if (rid === null) return null;
+  const resource = new Resource(rid);
   return {
-    available: true,
-    update,
-    version: update.version,
+    download(attempt, onProgress) {
+      const progress = new Channel<Progress>();
+      progress.onmessage = onProgress;
+      return invokeTauriCommand<boolean>("update_download", {
+        rid,
+        attempt,
+        progress,
+      });
+    },
+    cancel: (attempt) =>
+      invokeTauriCommand<void>("update_cancel", { rid, attempt }),
+    install: () => invokeTauriCommand<void>("update_install", { rid }),
+    close: () => resource.close(),
   };
-}
-
-/** 下载并安装更新。 */
-export async function downloadAndInstallUpdate(
-  update: Update,
-  onEvent?: (event: DownloadEvent) => void,
-) {
-  await update.downloadAndInstall(onEvent);
 }

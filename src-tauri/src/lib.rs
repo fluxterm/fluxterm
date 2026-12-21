@@ -238,6 +238,14 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            #[cfg(desktop)]
+            commands::updater::update_check,
+            #[cfg(desktop)]
+            commands::updater::update_download,
+            #[cfg(desktop)]
+            commands::updater::update_cancel,
+            #[cfg(desktop)]
+            commands::updater::update_install,
             profile_list,
             config_read_text,
             config_write_text,

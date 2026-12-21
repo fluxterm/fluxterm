@@ -440,7 +440,24 @@ export const enUsTranslations = {
   "about.checkForUpdates": "Check for Updates",
   "about.checkingForUpdates": "Checking...",
   "about.upToDate": "You're Up to Date",
-  "about.updateNow": "Update Now",
+  "about.updateNow": "Download Update",
+  "about.retryCheck": "Check Again",
+  "about.cancelling": "Cancelling…",
+  "about.verifying": "Verifying…",
+  "about.retryDownload": "Retry Download",
+  "about.installRestart": "Install and Restart",
+  "about.installing": "Installing…",
+  "about.retryInstall": "Retry Install and Restart",
+  "about.restarting": "Restarting…",
+  "about.retryRestart": "Retry Restart",
+  "about.updateReadyToast":
+    "Update downloaded. Select “Install and Restart” in About.",
+  "about.downloadFailedToast":
+    "Update download failed. Retry the download in About.",
+  "about.verifyFailedToast":
+    "Update verification failed. Download the update again.",
+  "about.cancelFailedToast": "Could not cancel the download. Please try again.",
+  "about.installFailedToast": "Installation failed. Retry in About.",
   "about.updating": "Downloading...",
   "about.updateCheckUpToDateToast": "FluxTerm is already up to date",
   "about.updateCheckFailedToast":
