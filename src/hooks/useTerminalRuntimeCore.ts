@@ -31,7 +31,7 @@ import type {
 } from "@xterm/addon-search";
 import type { Unicode11Addon } from "@xterm/addon-unicode11";
 import type { WebLinksAddon } from "@xterm/addon-web-links";
-import type { WebglAddon } from "@xterm/addon-webgl";
+import { createTerminalRenderer } from "@/features/terminal/core/renderer";
 import type {
   CommandHistoryLiveCapture,
   DisconnectReason,
@@ -226,11 +226,10 @@ type TerminalBundle = TerminalSurface & {
   searchAddon: SearchAddon | null;
   unicode11Addon: Unicode11Addon | null;
   webLinksAddon: WebLinksAddon | null;
-  webglAddon: WebglAddon | null;
+  renderer: ReturnType<typeof createTerminalRenderer>;
   host: HTMLDivElement;
   disposables: Disposable[];
   outputQueue: ReturnType<typeof createOutputQueue>;
-  visible: boolean;
 };
 
 type FocusedLineState = {
@@ -1271,9 +1270,9 @@ export default function useTerminalRuntime({
           if (observedContainersRef.current.get(sessionId) !== entry.target)
             return;
           const bundle = terminalsRef.current[sessionId];
-          if (bundle)
-            bundle.visible =
-              entry.contentRect.width > 0 && entry.contentRect.height > 0;
+          bundle?.renderer.setVisible(
+            entry.contentRect.width > 0 && entry.contentRect.height > 0,
+          );
           syncTerminalSize(sessionId);
         });
       });
@@ -1331,8 +1330,8 @@ export default function useTerminalRuntime({
       latest.mountVersion !== mountVersion
     )
       return;
-    latest.visible = isTerminalSurfaceVisible(latest);
-    if (!latest.visible) return;
+    latest.renderer.setVisible(isTerminalSurfaceVisible(latest));
+    if (!latest.renderer.visible) return;
     safeFit(latest.fitAddon, latest.host);
     const hostHeight = latest.host.clientHeight;
     const rows = latest.terminal.rows;
@@ -1692,18 +1691,12 @@ export default function useTerminalRuntime({
     term.loadAddon(fit);
     term.open(host);
 
-    let webglAddon: WebglAddon | null = null;
-    // 半透明背景下禁用 WebGL，避免终端画布实色化导致与其它区域透明度不一致。
-    const shouldUseWebgl = !hasTranslucentAlpha(themeRef.current.background);
-    // 优先启用 WebGL 渲染；不可用时保持默认渲染路径，确保兼容性。
-    if (modules.WebglAddon && shouldUseWebgl) {
-      try {
-        webglAddon = new modules.WebglAddon();
-        term.loadAddon(webglAddon);
-      } catch {
-        webglAddon = null;
-      }
-    }
+    const renderer = createTerminalRenderer(
+      modules.WebglAddon,
+      (addon) => term.loadAddon(addon),
+      () => term.refresh(0, term.rows - 1),
+      !hasTranslucentAlpha(themeRef.current.background),
+    );
     let searchAddon: SearchAddon | null = null;
     if (modules.SearchAddon) {
       try {
@@ -1750,13 +1743,12 @@ export default function useTerminalRuntime({
       searchAddon,
       unicode11Addon,
       webLinksAddon,
-      webglAddon,
+      renderer,
       container,
       runtime,
       mountVersion: 1,
       host,
       disposables: [],
-      visible: false,
       outputQueue: createOutputQueue({
         write(data, done) {
           osc7SeenDuringWriteRef.current[sessionId] = false;
@@ -2046,7 +2038,8 @@ export default function useTerminalRuntime({
 
     bundle.disposables.push(
       term.onWriteParsed(() => {
-        if (bundle.visible) suppressCursorDuringStreamingOutput(sessionId);
+        if (bundle.renderer.visible)
+          suppressCursorDuringStreamingOutput(sessionId);
       }),
     );
 
@@ -2145,6 +2138,7 @@ export default function useTerminalRuntime({
     disposeFocusedLine(sessionId);
     disposePromptParseState(sessionId);
     bundle.outputQueue.dispose();
+    bundle.renderer.dispose();
     bundle.disposables.forEach((disposable) => disposable.dispose());
     bundle.terminal.dispose();
     bundle.runtime.remove();
@@ -2188,7 +2182,7 @@ export default function useTerminalRuntime({
         observedContainersRef.current.delete(sessionId);
         const bundle = terminalsRef.current[sessionId];
         if (bundle) {
-          bundle.visible = false;
+          bundle.renderer.setVisible(false);
           attachTerminalSurface(bundle, null);
         }
       }
@@ -2253,13 +2247,7 @@ export default function useTerminalRuntime({
   useEffect(() => {
     Object.values(terminalsRef.current).forEach((bundle) => {
       bundle.terminal.options.theme = theme;
-    });
-    if (!hasTranslucentAlpha(theme.background)) return;
-    // 切换到半透明主题时释放 WebGL，回退默认渲染器以确保透明背景生效。
-    Object.values(terminalsRef.current).forEach((bundle) => {
-      if (!bundle.webglAddon) return;
-      bundle.webglAddon.dispose();
-      bundle.webglAddon = null;
+      bundle.renderer.setOpaque(!hasTranslucentAlpha(theme.background));
     });
   }, [theme]);
 
