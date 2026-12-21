@@ -12,23 +12,20 @@ on:
 env:
   NODE_VERSION: "24"
 
+# 同一时间只允许一轮构建写入发布附件。
+concurrency:
+  group: fluxterm-release
+  cancel-in-progress: false
+
 jobs:
-  publish-tauri:
+  prepare:
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-
-    runs-on: ${{ matrix.os }}
-
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      release_id: ${{ steps.draft.outputs.result }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -57,6 +54,57 @@ jobs:
           console.log(`Release tag: ${version}, prerelease: ${prerelease}`);
           appendFileSync(process.env.GITHUB_OUTPUT, `tag=${version}\nprerelease=${prerelease}\n`);
           NODE
+
+      - name: Create or reuse release draft
+        id: draft
+        uses: actions/github-script@v8
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+        with:
+          script: |
+            const { TAG, PRERELEASE, RELEASE_NAME } = process.env;
+            const repo = context.repo;
+            const prerelease = PRERELEASE === 'true';
+            // 草稿可能尚未创建 Git 标签，按版本查找并保留已有的发布说明。
+            for await (const { data } of github.paginate.iterator(github.rest.repos.listReleases, {
+              ...repo, per_page: 100,
+            })) {
+              const existing = data.find(release => release.tag_name === TAG);
+              if (!existing) continue;
+              if (!existing.draft || existing.prerelease !== prerelease) {
+                throw new Error(`Release ${TAG} is already published or has a different release type`);
+              }
+              return existing.id;
+            }
+            const { data } = await github.rest.repos.createRelease({
+              ...repo, tag_name: TAG, target_commitish: context.sha,
+              name: RELEASE_NAME || `Version ${TAG}`,
+              body: '--notes "See [CHANGELOG.md](https://github.com/fluxterm/fluxterm/blob/main/CHANGELOG.md) for release notes."',
+              draft: true, prerelease,
+            });
+            return data.id;
+
+  publish-tauri:
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -95,14 +143,38 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ steps.meta.outputs.tag }}
-          releaseName: ${{ inputs.release_name || format('Version {0}', steps.meta.outputs.tag) }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          tagName: ${{ needs.prepare.outputs.tag }}
           releaseBody: "See CHANGELOG.md for release notes."
           releaseDraft: true
-          prerelease: ${{ steps.meta.outputs.prerelease }}
+          prerelease: ${{ needs.prepare.outputs.prerelease }}
           tauriScript: pnpm
           # RPM 的 Version 字段不允许连字符，Linux 预发布版仅构建 DEB 和 AppImage。
           args: >-
             --target ${{ matrix.target }}
-            ${{ runner.os == 'Linux' && steps.meta.outputs.prerelease == 'true' && '--bundles deb,appimage' || '' }}
+            ${{ runner.os == 'Linux' && needs.prepare.outputs.prerelease == 'true' && '--bundles deb,appimage' || '' }}
           includeUpdaterJson: true
+
+  publish-prerelease:
+    needs: [prepare, publish-tauri]
+    if: success() && needs.prepare.outputs.prerelease == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish completed pre-release
+        uses: actions/github-script@v8
+        env:
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        with:
+          script: |
+            const release = { ...context.repo, release_id: Number(process.env.RELEASE_ID) };
+            const { data } = await github.rest.repos.getRelease(release);
+            if (!data.draft || !data.prerelease || data.tag_name !== process.env.TAG) {
+              throw new Error('Expected a matching pre-release draft');
+            }
+            await github.rest.repos.updateRelease({
+              ...release, target_commitish: context.sha,
+              draft: false, prerelease: true, make_latest: 'false',
+            });
