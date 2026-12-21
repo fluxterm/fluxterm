@@ -18,6 +18,9 @@ export const TERMINAL_MOUNT_RETRY_LIMIT = 8;
 /** 单次提交给 xterm 解析的最大字符数，避免大块输出长时间占用 UI 线程。 */
 export const TERMINAL_OUTPUT_WRITE_BATCH_CHARS = 64 * 1024;
 
+/** 仅限制目录识别使用的单行原始文本，含 ANSI 控制序列，不裁剪 xterm 输出。 */
+export const TERMINAL_PROMPT_MAX_CHARS = 8192;
+
 /** 未挂载终端允许保留的尾部输出字符数，防止后台会话缓存无限增长。 */
 export const TERMINAL_DETACHED_BUFFER_MAX_CHARS = 1024 * 1024;
 

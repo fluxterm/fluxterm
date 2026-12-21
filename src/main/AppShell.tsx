@@ -887,7 +887,6 @@ export default function AppShell() {
     terminalFontSize,
     scrollback,
     activeSessionId: sessionState.activeSessionId,
-    activeSession: sessionState.activeSession,
     sessions: sessionState.sessions,
     sessionStatesRef: sessionRefs.sessionStatesRef,
     sessionReasonsRef: sessionRefs.sessionReasonsRef,

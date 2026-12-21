@@ -60,6 +60,10 @@ import {
   TERMINAL_MOUNT_RETRY_LIMIT,
   TERMINAL_OUTPUT_WRITE_BATCH_CHARS,
 } from "@/features/terminal/core/constants";
+import {
+  scanPromptOutput,
+  type PromptParseState,
+} from "@/features/terminal/core/promptParser";
 import { registerTerminalOutputListener } from "@/features/terminal/core/listeners";
 import { extractErrorMessage } from "@/shared/errors/appError";
 import { normalizeTerminalWordSeparators } from "@/constants/terminalWordSeparators";
@@ -94,7 +98,6 @@ type UseTerminalRuntimeProps = {
   terminalFontSize?: number;
   resolveWordSeparators?: (sessionId: string) => string | null | undefined;
   activeSessionId: string | null;
-  activeSession: Session | null;
   sessions: Session[];
   onSizeChange?: (size: { cols: number; rows: number }) => void;
   sessionStatesRef: React.RefObject<Record<string, SessionStateUi>>;
@@ -264,10 +267,6 @@ type XtermTerminalInternal = Terminal & {
   };
 };
 
-type PromptParseState = {
-  carry: string;
-};
-
 type MacCapsImeCompositionState = {
   composing: boolean;
   typedText: string;
@@ -365,13 +364,6 @@ function safeFit(fitter: FitAddon, container?: HTMLElement | null) {
   }
 }
 
-function stripAnsiForPromptParsing(text: string) {
-  return text
-    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "")
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\u001b[@-_]/g, "");
-}
-
 /** 判断按键是否是中文输入法组合态下需要保留的拉丁字母输入。 */
 function isTrackableMacCapsImeKey(event: KeyboardEvent) {
   return (
@@ -433,66 +425,6 @@ function hasTranslucentAlpha(color: string) {
   return Number.isFinite(alpha) && alpha < 1;
 }
 
-/**
- * 当前只支持 bash 常见提示符形态：
- * 1. user@host:/abs/path$
- * 2. user@host:~/path$
- * 3. /abs/path$
- * 4. ~/path$
- * 不再继续兼容 zsh 的缩略路径提示符，因为它通常不给出可稳定还原的绝对路径。
- *
- * PATH_SYNC_GIT_BASH_TODO:
- * 后续如果要支持 Git Bash，请优先从这里扩展提示符匹配规则。
- */
-function matchPromptPath(line: string) {
-  const trimmed = line.trimEnd();
-  const promptMatch =
-    trimmed.match(
-      /(?:^|\s)(?:[^@\s]+@)?[^:\s]+:(?<path>~(?:\/[^\s#$]*)?|\/[^\s#$]*)\s*[#$]$/,
-    ) ?? trimmed.match(/(?:^|\s)(?<path>~(?:\/[^\s#$]*)?|\/[^\s#$]*)\s*[#$]$/);
-  return promptMatch?.groups?.path ?? null;
-}
-
-function matchPromptUsername(line: string) {
-  const trimmed = line.trimEnd();
-  const promptMatch =
-    trimmed.match(
-      /(?:^|\s)(?<username>[^@\s:]+)@[^:\s]+:(?:~(?:\/[^\s#$]*)?|\/[^\s#$]*)\s*[#$]$/,
-    ) ?? trimmed.match(/(?:^|\s)(?<username>[^@\s:]+)@[^:\s]+\s*[$#]$/);
-  return promptMatch?.groups?.username ?? null;
-}
-
-/**
- * 识别 Windows cmd.exe 常见提示符：
- * 1. C:\Users\name>
- * 2. D:\repo\app>
- * 3. \\server\share\dir>
- *
- * 当前先只覆盖标准“当前目录 + >”形式，不兼容高度自定义的 PROMPT。
- */
-function matchCmdPromptPath(line: string) {
-  const trimmed = line.trimEnd();
-  const promptMatch = trimmed.match(
-    /(?:^|\s)(?<path>(?:[A-Za-z]:\\(?:[^<>:"/|?*\r\n]+\\)*[^<>:"/|?*\r\n]*|\\\\[^\\/\s]+\\[^\\/\s]+(?:\\[^<>:"/|?*\r\n]+)*))>\s*$/,
-  );
-  return promptMatch?.groups?.path ?? null;
-}
-
-/**
- * 识别“看起来像 shell prompt，但又不满足 bash 解析规则”的场景。
- * 一旦命中，就把该会话标记为“不再解析路径”，避免在 zsh/sh 或自定义 prompt 下反复尝试。
- */
-function looksLikeUnsupportedPrompt(line: string) {
-  const trimmed = line.trimEnd();
-  if (!trimmed) return false;
-  if (!/[#$%]$/.test(trimmed)) return false;
-  return (
-    /(?:^|\s)(?:[^@\s]+@)?[^:\s]+:[^\s]+\s*%$/.test(trimmed) ||
-    /(?:^|\s)(?:[^@\s]+@)?[^:\s]+:[^\s]+\s*[$#]$/.test(trimmed) ||
-    /(?:^|\s)(?:[^@\s]+@)?[^:\s]+\s*[$#]$/.test(trimmed)
-  );
-}
-
 function normalizeCommandCaptureLine(line: string) {
   return line.replace(/\u00a0/g, " ");
 }
@@ -514,7 +446,6 @@ export default function useTerminalRuntime({
   terminalFontSize = DEFAULT_TERMINAL_FONT_SIZE,
   resolveWordSeparators,
   activeSessionId,
-  activeSession,
   sessions,
   onSizeChange,
   sessionStatesRef,
@@ -609,6 +540,7 @@ export default function useTerminalRuntime({
     setLastCommand,
     sendSessionInput,
     resizeSession,
+    onSizeChange,
     onWorkingDirectoryChange,
     onPathSyncSupportChange,
     resolveBellConfig,
@@ -728,6 +660,7 @@ export default function useTerminalRuntime({
       setLastCommand,
       sendSessionInput,
       resizeSession,
+      onSizeChange,
       onWorkingDirectoryChange,
       onPathSyncSupportChange,
       resolveBellConfig,
@@ -750,6 +683,7 @@ export default function useTerminalRuntime({
     reconnectSession,
     triggerScheduledReconnectNow,
     resizeSession,
+    onSizeChange,
     setLastCommand,
     onWorkingDirectoryChange,
     onPathSyncSupportChange,
@@ -1299,19 +1233,32 @@ export default function useTerminalRuntime({
     }
   }
 
-  function syncTerminalSize(sessionId: string) {
-    const bundle = terminalsRef.current[sessionId];
-    if (!bundle || !isTerminalSurfaceVisible(bundle)) return;
-    safeFit(bundle.fitAddon, bundle.host);
-    const sizeKey = `${bundle.terminal.cols}x${bundle.terminal.rows}`;
-    if (lastResizedSizeRef.current[sessionId] === sizeKey) {
-      return;
-    }
-    lastResizedSizeRef.current[sessionId] = sizeKey;
-    handlersRef.current
-      .resizeSession(sessionId, bundle.terminal.cols, bundle.terminal.rows)
-      .catch(() => {});
-  }
+  /** 布局测量完成后通知活动会话，只有尺寸变化时才让后端调整 PTY。 */
+  const publishTerminalSize = useCallback(
+    (sessionId: string, bundle: TerminalBundle) => {
+      const { cols, rows } = bundle.terminal;
+      if (activeSessionIdRef.current === sessionId)
+        handlersRef.current.onSizeChange?.({ cols, rows });
+      const sizeKey = `${cols}x${rows}`;
+      if (lastResizedSizeRef.current[sessionId] === sizeKey) {
+        return;
+      }
+      lastResizedSizeRef.current[sessionId] = sizeKey;
+      handlersRef.current.resizeSession(sessionId, cols, rows).catch(() => {});
+    },
+    [],
+  );
+
+  /** 容器或字体变化时仅测量可见终端，隐藏标签在显示时重新适配。 */
+  const syncTerminalSize = useCallback(
+    (sessionId: string) => {
+      const bundle = terminalsRef.current[sessionId];
+      if (!bundle || !isTerminalSurfaceVisible(bundle)) return;
+      safeFit(bundle.fitAddon, bundle.host);
+      publishTerminalSize(sessionId, bundle);
+    },
+    [publishTerminalSize],
+  );
 
   function ensureResizeObserver() {
     if (!resizeObserverRef.current) {
@@ -1478,7 +1425,7 @@ export default function useTerminalRuntime({
         latest.terminal.focus();
       }
     }
-    syncTerminalSize(sessionId);
+    publishTerminalSize(sessionId, latest);
     latest.terminal.refresh(0, latest.terminal.rows - 1);
   }
 
@@ -1499,7 +1446,7 @@ export default function useTerminalRuntime({
 
   function ensurePromptParseState(sessionId: string) {
     if (!promptParseStateRef.current[sessionId]) {
-      promptParseStateRef.current[sessionId] = { carry: "" };
+      promptParseStateRef.current[sessionId] = { carry: "", skipping: false };
     }
     return promptParseStateRef.current[sessionId];
   }
@@ -1565,11 +1512,8 @@ export default function useTerminalRuntime({
   }
 
   /**
-   * 这里只支持 bash 常见的绝对路径/家目录提示符。
-   * 遇到 zsh、sh 或其他无法稳定反推出绝对路径的 prompt 时，当前会话只记一条日志，
-   * 然后直接停止后续解析，避免重复匹配和刷日志。
-   * 解析职责也刻意保持很窄：这里只负责从输出里提取“当前 prompt 用户 + 路径”，
-   * 不在终端层直接判断 SFTP 是否还能安全联动，那个决策交给上层和 SSH 登录用户一起做。
+   * 从 Bash 和 CMD 提示符补充目录。同批已有 OSC 7 时只更新用户名，
+   * 避免提示符覆盖上报的完整路径。是否允许联动 SFTP 由上层判断。
    */
   function parseWorkingDirectoryFromPrompt(
     sessionId: string,
@@ -1579,87 +1523,13 @@ export default function useTerminalRuntime({
     const hasOsc7Support = !!hasOsc7SupportBySessionRef.current[sessionId];
     if (disabledPromptParsingRef.current[sessionId] && !hasOsc7Support) return;
     const state = ensurePromptParseState(sessionId);
-    const suppressPathPublish = !!options?.suppressPathPublish;
-    // 先剥离 ANSI，再按“行 + 最后一段未闭合 prompt 缓冲”解析，
-    // 兼容终端输出被拆成多个事件时的 prompt 拼接。
-    const normalized = stripAnsiForPromptParsing(data).replace(/\r\n/g, "\n");
-    const combined = `${state.carry}${normalized}`;
-    const lines = combined.split(/\n|\r/);
-    state.carry = lines.pop() ?? "";
-
-    lines.forEach((line) => {
-      const username = matchPromptUsername(line);
-      if (username) {
-        promptUsernameBySessionRef.current[sessionId] = username;
+    scanPromptOutput(state, data, ({ path, username, source, unsupported }) => {
+      if (username) promptUsernameBySessionRef.current[sessionId] = username;
+      if (path && !options?.suppressPathPublish) {
+        maybePublishWorkingDirectory(sessionId, { username, path }, source);
       }
-      const path = matchPromptPath(line);
-      if (path) {
-        if (!suppressPathPublish) {
-          maybePublishWorkingDirectory(
-            sessionId,
-            {
-              username,
-              path,
-            },
-            "prompt",
-          );
-        }
-        return;
-      }
-      const cmdPath = matchCmdPromptPath(line);
-      if (cmdPath) {
-        if (!suppressPathPublish) {
-          maybePublishWorkingDirectory(
-            sessionId,
-            {
-              username: null,
-              path: cmdPath,
-            },
-            "cmd",
-          );
-        }
-        return;
-      }
-      if (!hasOsc7Support && looksLikeUnsupportedPrompt(line)) {
-        disablePromptParsing(sessionId);
-      }
+      if (unsupported && !hasOsc7Support) disablePromptParsing(sessionId);
     });
-
-    const trailingUsername = matchPromptUsername(state.carry);
-    if (trailingUsername) {
-      promptUsernameBySessionRef.current[sessionId] = trailingUsername;
-    }
-    const trailingPath = matchPromptPath(state.carry);
-    if (trailingPath) {
-      if (!suppressPathPublish) {
-        maybePublishWorkingDirectory(
-          sessionId,
-          {
-            username: trailingUsername,
-            path: trailingPath,
-          },
-          "prompt",
-        );
-      }
-      return;
-    }
-    const trailingCmdPath = matchCmdPromptPath(state.carry);
-    if (trailingCmdPath) {
-      if (!suppressPathPublish) {
-        maybePublishWorkingDirectory(
-          sessionId,
-          {
-            username: null,
-            path: trailingCmdPath,
-          },
-          "cmd",
-        );
-      }
-      return;
-    }
-    if (!hasOsc7Support && looksLikeUnsupportedPrompt(state.carry)) {
-      disablePromptParsing(sessionId);
-    }
   }
 
   function syncCursorBlink(sessionId: string, enabled: boolean) {
@@ -2426,7 +2296,7 @@ export default function useTerminalRuntime({
     };
   }, []);
 
-  // 会话切换时需要立即观察并挂载活动终端，依赖按会话数据驱动即可。
+  // 主题变更只更新已有实例的渲染选项。
   useEffect(() => {
     Object.values(terminalsRef.current).forEach((bundle) => {
       bundle.terminal.options.theme = theme;
@@ -2440,7 +2310,6 @@ export default function useTerminalRuntime({
     });
   }, [theme]);
 
-  // 清理失效会话终端，避免随着 disposeTerminal identity 变化重复清理扫描。
   useEffect(() => {
     Object.values(terminalsRef.current).forEach((bundle) => {
       bundle.terminal.options.scrollback = scrollback;
@@ -2465,34 +2334,24 @@ export default function useTerminalRuntime({
       terminalFontFamilyMode === "system"
         ? cssTerminalFontFamily
         : resolveTerminalFontFamily(terminalFontFamilyMode);
-    Object.values(terminalsRef.current).forEach((bundle) => {
+    Object.entries(terminalsRef.current).forEach(([sessionId, bundle]) => {
       bundle.terminal.options.fontFamily = nextFontFamily;
-      safeFit(bundle.fitAddon, bundle.host);
+      syncTerminalSize(sessionId);
     });
-  }, [terminalFontFamilyMode]);
+  }, [terminalFontFamilyMode, syncTerminalSize]);
 
   useEffect(() => {
     const nextFontSize = normalizeTerminalFontSize(terminalFontSize);
-    Object.values(terminalsRef.current).forEach((bundle) => {
+    Object.entries(terminalsRef.current).forEach(([sessionId, bundle]) => {
       bundle.terminal.options.fontSize = nextFontSize;
-      safeFit(bundle.fitAddon, bundle.host);
+      syncTerminalSize(sessionId);
     });
-  }, [terminalFontSize]);
+  }, [terminalFontSize, syncTerminalSize]);
 
+  // 宿主注册负责观察尺寸，异步创建完成后自行挂载。此处只处理活动会话切换。
   useEffect(() => {
-    if (!activeSessionId || !activeSession) return;
-    observeTerminalContainerRef.current(
-      terminalsRef.current[activeSessionId]?.container ?? null,
-      activeSessionId,
-    );
-    finalizeTerminalMountRef.current(activeSessionId);
-    const bundle = terminalsRef.current[activeSessionId];
-    if (!bundle) return;
-    onSizeChange?.({
-      cols: bundle.terminal.cols,
-      rows: bundle.terminal.rows,
-    });
-  }, [activeSession, activeSessionId, onSizeChange, terminalReadyBySession]);
+    if (activeSessionId) finalizeTerminalMountRef.current(activeSessionId);
+  }, [activeSessionId]);
 
   useLayoutEffect(() => {
     const activeIds = new Set(sessions.map((item) => item.sessionId));
