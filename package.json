@@ -1,7 +1,6 @@
 {
   "name": "fluxterm",
   "private": true,
-  "version": "0.12.1",
   "type": "module",
   "scripts": {
     "version:set": "node scripts/set-version.mjs",

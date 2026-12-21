@@ -1,8 +1,8 @@
 import pkg from "../package.json";
+import { version as tauriVersion } from "../src-tauri/tauri.conf.json";
 import { formatBuildTime } from "@/utils/format";
 
 type PackageJson = {
-  version?: string;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
 };
@@ -25,7 +25,8 @@ const detectWebViewVersion = () => {
   return "unknown";
 };
 
-export const APP_VERSION = packageJson.version ?? "unknown";
+/** 在桌面端读取运行时版本前，以及浏览器预览时，使用 Tauri 配置版本。 */
+export const APP_VERSION = tauriVersion;
 const envGitHash: unknown = import.meta.env.VITE_GIT_HASH;
 const envBuildTime: unknown = import.meta.env.VITE_BUILD_TIME;
 

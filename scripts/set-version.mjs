@@ -10,13 +10,7 @@ if (!nextVersion) {
   process.exit(1);
 }
 
-const jsonFiles = [
-  "package.json",
-  "src-tauri/tauri.conf.json",
-];
-
-const cargoTomlPath = "Cargo.toml";
-
+/** 同步安装包与发布流程使用的应用版本。 */
 async function updateJsonVersion(relativePath) {
   const absolutePath = path.join(repoRoot, relativePath);
   const raw = await fs.readFile(absolutePath, "utf8");
@@ -34,6 +28,7 @@ async function updateJsonVersion(relativePath) {
   console.log(`updated ${relativePath}`);
 }
 
+/** 同步 Rust 各成员继承的工作空间版本。 */
 async function updateCargoWorkspaceVersion(relativePath) {
   const absolutePath = path.join(repoRoot, relativePath);
   const raw = await fs.readFile(absolutePath, "utf8");
@@ -51,7 +46,7 @@ async function updateCargoWorkspaceVersion(relativePath) {
   console.log(`updated ${relativePath}`);
 }
 
-await Promise.all(jsonFiles.map(updateJsonVersion));
-await updateCargoWorkspaceVersion(cargoTomlPath);
+await updateJsonVersion("src-tauri/tauri.conf.json");
+await updateCargoWorkspaceVersion("Cargo.toml");
 
 console.log(`version synced to ${nextVersion}`);
