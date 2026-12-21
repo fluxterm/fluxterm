@@ -1,17 +1,13 @@
 name: Release
 
-run-name: "Version ${{ inputs.tag_name }}"
+run-name: "Release ${{ github.ref_name }}"
 
 on:
   workflow_dispatch:
     inputs:
-      tag_name:
-        description: "App version (e.g. 0.1.0)"
-        required: true
       release_name:
-        description: "The name of the release."
+        description: "Optional release title (defaults to Version <app version>)"
         required: false
-        default: Version
 
 env:
   NODE_VERSION: "24"
@@ -41,15 +37,26 @@ jobs:
         id: meta
         shell: bash
         run: |
-          set -euo pipefail
-          version=$(node -e "const fs=require('fs'); const cfg=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8')); process.stdout.write(cfg.version);")
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { appendFileSync } = require('node:fs');
+          const { resolve } = require('node:path');
+          const { version } = require('./src-tauri/tauri.conf.json');
 
-          if [ "${{ inputs.tag_name }}" != "$version" ]; then
-            echo "Input tag_name (${{ inputs.tag_name }}) does not match src-tauri/tauri.conf.json version ($version)." >&2
-            exit 1
-          fi
+          // 读取桌面应用实际继承的工作区版本，不解析 TOML 文本。
+          const metadata = JSON.parse(execFileSync('cargo', [
+            'metadata', '--format-version', '1', '--no-deps', '--locked',
+          ], { encoding: 'utf8' }));
+          const app = metadata.packages.find(pkg => pkg.manifest_path === resolve('src-tauri/Cargo.toml'));
+          if (!version || version !== app?.version) {
+            throw new Error(`Version mismatch: src-tauri/tauri.conf.json (${version}) vs Cargo.toml (${app?.version})`);
+          }
 
-          echo "tag=$version" >> "$GITHUB_OUTPUT"
+          // Cargo 已校验 SemVer，忽略构建信息中可能出现的连字符。
+          const prerelease = version.split('+')[0].includes('-');
+          console.log(`Release tag: ${version}, prerelease: ${prerelease}`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `tag=${version}\nprerelease=${prerelease}\n`);
+          NODE
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -89,10 +96,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ steps.meta.outputs.tag }}
-          releaseName: ${{ inputs.release_name == 'Version' && 'Version __VERSION__' || inputs.release_name }}
+          releaseName: ${{ inputs.release_name || format('Version {0}', steps.meta.outputs.tag) }}
           releaseBody: "See CHANGELOG.md for release notes."
           releaseDraft: true
-          prerelease: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
           tauriScript: pnpm
           args: --target ${{ matrix.target }}
           includeUpdaterJson: true
