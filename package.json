@@ -27,7 +27,7 @@
     "app-error:test": "node --experimental-strip-types --test src/shared/errors/*.test.ts",
     "connection-validation:test": "node --experimental-strip-types --test src/features/session/core/connectionValidation.test.ts",
     "command-input-tracker:test": "node --experimental-strip-types --test src/features/command-history/core/inputTracker.test.ts",
-    "terminal-lifecycle:test": "node --experimental-strip-types --test src/features/terminal/core/runtimeLifecycle.test.ts src/features/terminal/core/promptParser.test.ts",
+    "terminal-lifecycle:test": "node --experimental-strip-types --test src/features/terminal/core/*.test.ts",
     "sftp-transfer-state:test": "node --experimental-strip-types --test src/features/sftp/core/transferState.test.ts",
     "performance-telemetry:check": "node scripts/check-performance-telemetry.mjs",
     "runtime-message:check": "node scripts/check-runtime-messages.mjs",

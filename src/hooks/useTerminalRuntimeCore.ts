@@ -58,13 +58,16 @@ import {
   SELECTION_AUTO_COPY_DEBOUNCE_MS,
   TERMINAL_DETACHED_BUFFER_MAX_CHARS,
   TERMINAL_MOUNT_RETRY_LIMIT,
-  TERMINAL_OUTPUT_WRITE_BATCH_CHARS,
 } from "@/features/terminal/core/constants";
 import {
   scanPromptOutput,
   type PromptParseState,
 } from "@/features/terminal/core/promptParser";
-import { registerTerminalOutputListener } from "@/features/terminal/core/listeners";
+import { createOutputQueue } from "@/features/terminal/core/outputQueue";
+import {
+  acknowledgeTerminalOutput,
+  registerTerminalOutputListener,
+} from "@/features/terminal/core/listeners";
 import { extractErrorMessage } from "@/shared/errors/appError";
 import { normalizeTerminalWordSeparators } from "@/constants/terminalWordSeparators";
 import { scheduleDeferredTask } from "@/hooks/useDeferredEffect";
@@ -226,10 +229,8 @@ type TerminalBundle = TerminalSurface & {
   webglAddon: WebglAddon | null;
   host: HTMLDivElement;
   disposables: Disposable[];
-  outputQueue: string[];
-  outputQueuedChars: number;
-  outputWritePending: boolean;
-  outputDrainTimer: number | null;
+  outputQueue: ReturnType<typeof createOutputQueue>;
+  visible: boolean;
 };
 
 type FocusedLineState = {
@@ -558,7 +559,7 @@ export default function useTerminalRuntime({
     parseWorkingDirectoryFromPrompt,
   );
   const appendSessionBufferRef = useRef(appendSessionBuffer);
-  const writeToBundleRef = useRef(writeToBundle);
+  const bufferedAckRef = useRef<Record<string, number>>({});
   const scheduleCommandCaptureRefreshRef = useRef(
     scheduleCommandCaptureRefresh,
   );
@@ -697,7 +698,6 @@ export default function useTerminalRuntime({
     parseWorkingDirectoryFromPromptRef.current =
       parseWorkingDirectoryFromPrompt;
     appendSessionBufferRef.current = appendSessionBuffer;
-    writeToBundleRef.current = writeToBundle;
     scheduleCommandCaptureRefreshRef.current = scheduleCommandCaptureRefresh;
     ensureTerminalRef.current = ensureTerminal;
     observeTerminalContainerRef.current = observeTerminalContainer;
@@ -1270,6 +1270,10 @@ export default function useTerminalRuntime({
           if (!sessionId) return;
           if (observedContainersRef.current.get(sessionId) !== entry.target)
             return;
+          const bundle = terminalsRef.current[sessionId];
+          if (bundle)
+            bundle.visible =
+              entry.contentRect.width > 0 && entry.contentRect.height > 0;
           syncTerminalSize(sessionId);
         });
       });
@@ -1295,92 +1299,13 @@ export default function useTerminalRuntime({
     observer.observe(container);
   }
 
-  /**
-   * 从队首提取一个有界批次，同时避免在 UTF-16 代理项中间切断字符串。
-   */
-  function takeTerminalOutputBatch(bundle: TerminalBundle) {
-    let batch = "";
-    while (
-      bundle.outputQueue.length > 0 &&
-      batch.length < TERMINAL_OUTPUT_WRITE_BATCH_CHARS
-    ) {
-      const next = bundle.outputQueue[0];
-      const remaining = TERMINAL_OUTPUT_WRITE_BATCH_CHARS - batch.length;
-      let takeLength = Math.min(next.length, remaining);
-      if (
-        takeLength > 0 &&
-        takeLength < next.length &&
-        /[\uD800-\uDBFF]/.test(next[takeLength - 1]) &&
-        /[\uDC00-\uDFFF]/.test(next[takeLength])
-      ) {
-        takeLength -= 1;
-      }
-      if (takeLength === 0) break;
-      batch += next.slice(0, takeLength);
-      bundle.outputQueuedChars -= takeLength;
-      if (takeLength === next.length) {
-        bundle.outputQueue.shift();
-      } else {
-        bundle.outputQueue[0] = next.slice(takeLength);
-      }
-    }
-    return batch;
-  }
-
-  /**
-   * 等待 xterm 完成当前批次后再调度下一批，给键盘和窗口事件留出执行机会。
-   */
-  function drainTerminalOutput(sessionId: string, bundle: TerminalBundle) {
-    if (
-      bundle.outputWritePending ||
-      bundle.outputDrainTimer !== null ||
-      bundle.outputQueuedChars === 0
-    ) {
-      return;
-    }
-    const data = takeTerminalOutputBatch(bundle);
-    if (!data) return;
-    bundle.outputWritePending = true;
-    osc7SeenDuringWriteRef.current[sessionId] = false;
-    bundle.terminal.write(data, () => {
-      const currentBundle = terminalsRef.current[sessionId];
-      if (currentBundle !== bundle) return;
-      const suppressPromptPathPublish = Boolean(
-        osc7SeenDuringWriteRef.current[sessionId],
-      );
-      delete osc7SeenDuringWriteRef.current[sessionId];
-      parseWorkingDirectoryFromPromptRef.current(sessionId, data, {
-        suppressPathPublish: suppressPromptPathPublish,
-      });
-      scheduleCommandCaptureRefreshRef.current(
-        sessionId,
-        autocompleteReconcilePendingRef.current[sessionId]
-          ? 0
-          : COMMAND_CAPTURE_DEBOUNCE_MS,
-      );
-      bundle.outputWritePending = false;
-      if (bundle.outputQueuedChars === 0) return;
-      bundle.outputDrainTimer = window.setTimeout(() => {
-        bundle.outputDrainTimer = null;
-        drainTerminalOutput(sessionId, bundle);
-      }, 0);
-    });
-  }
-
-  /** 将输出加入当前会话的串行 xterm 写队列。 */
-  function writeToBundle(
-    sessionId: string,
-    bundle: TerminalBundle,
-    data: string,
-  ) {
-    if (!data) return;
-    bundle.outputQueue.push(data);
-    bundle.outputQueuedChars += data.length;
-    drainTerminalOutput(sessionId, bundle);
-  }
-
   /** 为尚未创建终端实例的会话保留有界尾部输出。 */
-  function appendSessionBuffer(sessionId: string, data: string) {
+  function appendSessionBuffer(
+    sessionId: string,
+    data: string,
+    ackOffset: number | null,
+  ) {
+    if (ackOffset) bufferedAckRef.current[sessionId] = ackOffset;
     const buffer = sessionBuffersRef.current[sessionId] ?? "";
     const next = buffer + data;
     sessionBuffersRef.current[sessionId] =
@@ -1406,7 +1331,8 @@ export default function useTerminalRuntime({
       latest.mountVersion !== mountVersion
     )
       return;
-    if (!isTerminalSurfaceVisible(latest)) return;
+    latest.visible = isTerminalSurfaceVisible(latest);
+    if (!latest.visible) return;
     safeFit(latest.fitAddon, latest.host);
     const hostHeight = latest.host.clientHeight;
     const rows = latest.terminal.rows;
@@ -1830,10 +1756,33 @@ export default function useTerminalRuntime({
       mountVersion: 1,
       host,
       disposables: [],
-      outputQueue: [],
-      outputQueuedChars: 0,
-      outputWritePending: false,
-      outputDrainTimer: null,
+      visible: false,
+      outputQueue: createOutputQueue({
+        write(data, done) {
+          osc7SeenDuringWriteRef.current[sessionId] = false;
+          term.write(data, done);
+        },
+        parsed(data, drained) {
+          const suppressPathPublish =
+            !!osc7SeenDuringWriteRef.current[sessionId];
+          delete osc7SeenDuringWriteRef.current[sessionId];
+          parseWorkingDirectoryFromPromptRef.current(sessionId, data, {
+            suppressPathPublish,
+          });
+          // 后台会话仍解析目录。输入行在切回会话时刷新，不为每个输出块重置定时器。
+          const reconcile = autocompleteReconcilePendingRef.current[sessionId];
+          if (
+            reconcile ||
+            (drained && activeSessionIdRef.current === sessionId)
+          ) {
+            scheduleCommandCaptureRefreshRef.current(
+              sessionId,
+              reconcile ? 0 : COMMAND_CAPTURE_DEBOUNCE_MS,
+            );
+          }
+        },
+        acknowledge: (offset) => acknowledgeTerminalOutput(sessionId, offset),
+      }),
     };
 
     bundle.disposables.push(
@@ -2097,7 +2046,7 @@ export default function useTerminalRuntime({
 
     bundle.disposables.push(
       term.onWriteParsed(() => {
-        suppressCursorDuringStreamingOutput(sessionId);
+        if (bundle.visible) suppressCursorDuringStreamingOutput(sessionId);
       }),
     );
 
@@ -2160,7 +2109,11 @@ export default function useTerminalRuntime({
     const bufferedData = sessionBuffersRef.current[sessionId];
     if (bufferedData) {
       sessionBuffersRef.current[sessionId] = "";
-      writeToBundle(sessionId, bundle, bufferedData);
+      bundle.outputQueue.push(
+        bufferedData,
+        bufferedAckRef.current[sessionId] ?? null,
+      );
+      delete bufferedAckRef.current[sessionId];
     }
 
     // 首次挂载时，pane/header 布局和字体测量可能还没稳定。
@@ -2175,6 +2128,7 @@ export default function useTerminalRuntime({
     observedContainersRef.current.delete(sessionId);
     delete containersRef.current[sessionId];
     delete sessionBuffersRef.current[sessionId];
+    delete bufferedAckRef.current[sessionId];
     const bundle = terminalsRef.current[sessionId];
     if (!bundle) return;
     const captureTimer = commandCaptureTimersRef.current[sessionId];
@@ -2190,11 +2144,7 @@ export default function useTerminalRuntime({
     disposeSelectionAutoCopyTimer(sessionId);
     disposeFocusedLine(sessionId);
     disposePromptParseState(sessionId);
-    if (bundle.outputDrainTimer !== null) {
-      window.clearTimeout(bundle.outputDrainTimer);
-    }
-    bundle.outputQueue.length = 0;
-    bundle.outputQueuedChars = 0;
+    bundle.outputQueue.dispose();
     bundle.disposables.forEach((disposable) => disposable.dispose());
     bundle.terminal.dispose();
     bundle.runtime.remove();
@@ -2237,7 +2187,10 @@ export default function useTerminalRuntime({
         }
         observedContainersRef.current.delete(sessionId);
         const bundle = terminalsRef.current[sessionId];
-        if (bundle) attachTerminalSurface(bundle, null);
+        if (bundle) {
+          bundle.visible = false;
+          attachTerminalSurface(bundle, null);
+        }
       }
     },
     [],
@@ -2250,13 +2203,13 @@ export default function useTerminalRuntime({
 
     const registerListeners = async () => {
       const outputUnlisten = await registerTerminalOutputListener(
-        ({ sessionId, data }) => {
+        ({ sessionId, data, ackOffset }) => {
           if (!runtimeRunningRef.current) return;
           const bundle = terminalsRef.current[sessionId];
           if (bundle) {
-            writeToBundleRef.current(sessionId, bundle, data);
+            bundle.outputQueue.push(data, ackOffset);
           } else {
-            appendSessionBufferRef.current(sessionId, data);
+            appendSessionBufferRef.current(sessionId, data, ackOffset);
           }
         },
       );
@@ -2350,7 +2303,10 @@ export default function useTerminalRuntime({
 
   // 宿主注册负责观察尺寸，异步创建完成后自行挂载。此处只处理活动会话切换。
   useEffect(() => {
-    if (activeSessionId) finalizeTerminalMountRef.current(activeSessionId);
+    if (activeSessionId && terminalsRef.current[activeSessionId]) {
+      finalizeTerminalMountRef.current(activeSessionId);
+      scheduleCommandCaptureRefreshRef.current(activeSessionId, 0);
+    }
   }, [activeSessionId]);
 
   useLayoutEffect(() => {

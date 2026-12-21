@@ -11,6 +11,7 @@ pub mod serial;
 pub mod session;
 pub mod sftp;
 pub mod ssh_transport;
+pub mod terminal_output;
 pub mod types;
 pub mod util;
 

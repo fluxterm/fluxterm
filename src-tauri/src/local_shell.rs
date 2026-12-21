@@ -25,8 +25,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::mpsc::{RecvTimeoutError, channel, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,7 @@ use std::{os::windows::process::CommandExt, thread::sleep};
 
 use fluxterm_engine::{
     EngineError, Session, SessionState, TerminalSize,
+    terminal_output::{OutputAck, OutputWindow},
     util::{decode_terminal_output, now_epoch},
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -44,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
-use crate::ai::{record_terminal_exit_from_app, record_terminal_output_from_app};
+use crate::ai::record_terminal_exit_from_app;
 
 const LOCAL_PROFILE_ID: &str = "__local_shell__";
 const TERMINAL_OUTPUT_BATCH_BYTES: usize = 64 * 1024;
@@ -80,20 +81,14 @@ pub struct LocalShellLaunchConfig {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TerminalOutputPayload {
-    session_id: String,
-    data: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct TerminalExitPayload {
     session_id: String,
 }
 
 struct LocalShellHandle {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    output_ack: OutputAck,
     killer: Box<dyn ChildKiller + Send + Sync>,
     _reader_thread: thread::JoinHandle<()>,
     _output_thread: thread::JoinHandle<()>,
@@ -101,23 +96,33 @@ struct LocalShellHandle {
 }
 
 /// 向前端发送一个已聚合的本地终端输出批次。
-fn emit_local_terminal_output(app: &AppHandle, session_id: &str, data: String) {
+fn emit_local_terminal_output(
+    app: &AppHandle,
+    session_id: &str,
+    data: String,
+    window: &mut OutputWindow,
+) {
     if data.is_empty() {
         return;
     }
-    record_terminal_output_from_app(app, session_id, &data);
-    let _ = app.emit(
-        "terminal:output",
-        TerminalOutputPayload {
-            session_id: session_id.to_string(),
-            data,
-        },
-    );
+    let offset = window.record(data.len());
+    crate::events::emit_terminal_output(app, session_id.to_string(), data, offset);
 }
 
 /// 本地 Shell 共享状态。
 pub struct LocalShellState {
     sessions: Mutex<HashMap<String, LocalShellHandle>>,
+}
+
+impl LocalShellState {
+    /// 只更新已消费的位置，等待额度的线程不会持有会话表锁。
+    pub(crate) fn acknowledge_output(&self, session_id: &str, offset: u64) {
+        if let Ok(sessions) = self.sessions.lock()
+            && let Some(handle) = sessions.get(session_id)
+        {
+            handle.output_ack.acknowledge(offset);
+        }
+    }
 }
 
 impl Default for LocalShellState {
@@ -560,6 +565,7 @@ pub fn start_local_shell(
     let session_id_output = session_id.clone();
     let app_output = app.clone();
     let (output_done_tx, output_done_rx) = channel::<()>();
+    let (output_ack, mut output_window) = OutputWindow::open();
     let output_thread = thread::spawn(move || {
         let mut pending = Vec::with_capacity(TERMINAL_OUTPUT_BATCH_BYTES);
         while let Ok(first) = output_rx.recv() {
@@ -587,13 +593,17 @@ pub fn start_local_shell(
                 thread::sleep(remaining);
             }
             let data = decode_terminal_output(&mut pending, disconnected);
-            emit_local_terminal_output(&app_output, &session_id_output, data);
+            emit_local_terminal_output(&app_output, &session_id_output, data, &mut output_window);
             if disconnected {
                 break;
             }
+            // 暂停聚合线程后，既有有界通道会将压力传递给 PTY 读取线程。
+            if output_window.paused() && !tauri::async_runtime::block_on(output_window.resume()) {
+                return;
+            }
         }
         let data = decode_terminal_output(&mut pending, true);
-        emit_local_terminal_output(&app_output, &session_id_output, data);
+        emit_local_terminal_output(&app_output, &session_id_output, data, &mut output_window);
         let _ = output_done_tx.send(());
     });
 
@@ -614,7 +624,8 @@ pub fn start_local_shell(
 
     let handle = LocalShellHandle {
         master: pair.master,
-        writer,
+        writer: Arc::new(Mutex::new(writer)),
+        output_ack,
         killer,
         _reader_thread: reader_thread,
         _output_thread: output_thread,
@@ -645,23 +656,31 @@ pub fn write_local_shell(
     session_id: &str,
     data: &[u8],
 ) -> Result<(), EngineError> {
-    let mut sessions = state.sessions.lock().map_err(|_| {
+    let sessions = state.sessions.lock().map_err(|_| {
         EngineError::new(
             LOCAL_SHELL_LOCK_FAILED_CODE,
             "Local shell state is unavailable",
         )
     })?;
-    let handle = sessions.get_mut(session_id).ok_or_else(|| {
+    let handle = sessions.get(session_id).ok_or_else(|| {
         EngineError::new(LOCAL_SHELL_MISSING_CODE, "Local shell session not found")
     })?;
-    handle.writer.write_all(data).map_err(|err| {
+    let writer = Arc::clone(&handle.writer);
+    drop(sessions);
+    let mut writer = writer.lock().map_err(|_| {
+        EngineError::new(
+            LOCAL_SHELL_LOCK_FAILED_CODE,
+            "Local shell input is unavailable",
+        )
+    })?;
+    writer.write_all(data).map_err(|err| {
         EngineError::with_detail(
             LOCAL_SHELL_WRITE_FAILED_CODE,
             "Failed to write to the local shell",
             err.to_string(),
         )
     })?;
-    handle.writer.flush().map_err(|err| {
+    writer.flush().map_err(|err| {
         EngineError::with_detail(
             LOCAL_SHELL_WRITE_FAILED_CODE,
             "Failed to flush the local shell",
@@ -716,6 +735,8 @@ pub fn stop_local_shell(state: &LocalShellState, session_id: &str) -> Result<(),
     let mut handle = sessions.remove(session_id).ok_or_else(|| {
         EngineError::new(LOCAL_SHELL_MISSING_CODE, "Local shell session not found")
     })?;
+    drop(sessions);
+    drop(handle.output_ack);
     let _ = handle.killer.kill();
     Ok(())
 }

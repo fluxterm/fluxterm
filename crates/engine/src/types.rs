@@ -450,6 +450,7 @@ pub enum EngineEvent {
     TerminalOutput {
         session_id: String,
         data: String,
+        ack_offset: Option<u64>,
     },
     TerminalExit {
         session_id: String,

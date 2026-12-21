@@ -39,6 +39,7 @@ use crate::sftp::{
     sftp_upload_paths,
 };
 use crate::ssh_transport::{JumpHostSpec, connect_ssh_client};
+use crate::terminal_output::{OutputAck, OutputWindow};
 use crate::types::{
     EngineEvent, EventCallback, HostProfile, SessionState, SftpEntry, SftpProgress, SftpProgressOp,
     SftpTransferStatus, SshTunnelKind, SshTunnelRuntime, SshTunnelSpec, SshTunnelStatus,
@@ -54,6 +55,8 @@ const SSH_SHUTDOWN_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct SessionHandle {
     pub tx: mpsc::UnboundedSender<SessionCommand>,
+    pub(crate) input_tx: mpsc::UnboundedSender<TerminalInput>,
+    pub(crate) output_ack: OutputAck,
 }
 
 /// 为单个传输任务捕获准确的终态进度，同时继续向应用转发原始事件。
@@ -157,6 +160,7 @@ fn resolve_sftp_transfer_response(
 
 /// 将 SSH 通道累计的字节解码并发送为单个终端输出批次。
 fn emit_terminal_output_batch(
+    window: &mut OutputWindow,
     on_event: &EventCallback,
     session_id: &str,
     buffer: &mut Vec<u8>,
@@ -168,6 +172,7 @@ fn emit_terminal_output_batch(
     }
     on_event(EngineEvent::TerminalOutput {
         session_id: session_id.to_string(),
+        ack_offset: window.record(data.len()),
         data,
     });
 }
@@ -179,13 +184,14 @@ pub struct ExpectedHostKey {
     pub fingerprint_sha256: String,
 }
 
+/// 同一 PTY 的键盘输入和尺寸更新保持顺序，独立于输出暂停和连接关闭。
+pub(crate) enum TerminalInput {
+    Write(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
 /// 会话内部命令。
 pub enum SessionCommand {
-    Write(Vec<u8>),
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
     SftpList {
         path: String,
         respond_to: tokio::sync::oneshot::Sender<Result<Vec<SftpEntry>, EngineError>>,
@@ -908,6 +914,8 @@ pub(crate) struct SessionLoopRequest {
     pub(crate) jump_spec: JumpHostSpec,
     pub(crate) size: TerminalSize,
     pub(crate) rx: mpsc::UnboundedReceiver<SessionCommand>,
+    pub(crate) input_rx: mpsc::UnboundedReceiver<TerminalInput>,
+    pub(crate) output_window: OutputWindow,
     pub(crate) on_event: EventCallback,
 }
 
@@ -920,6 +928,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
         jump_spec,
         size,
         mut rx,
+        mut input_rx,
+        mut output_window,
         on_event,
     } = request;
     let connect_started_at = Instant::now();
@@ -970,7 +980,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
 
     authenticate(&mut session, &profile, AuthPurpose::Session).await?;
 
-    let mut channel = session.channel_open_session().await.map_err(|err| {
+    let channel = session.channel_open_session().await.map_err(|err| {
         EngineError::with_detail(
             "ssh_channel_open_failed",
             "Failed to open session channel",
@@ -1029,16 +1039,26 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     terminal_output_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     terminal_output_interval.tick().await;
 
+    // 保留正在写入的 Future，避免写入等待 SSH 窗口时阻塞消费确认或断开命令。
+    let (mut reader, channel) = channel.split();
+    let input_loop = async {
+        while let Some(input) = input_rx.recv().await {
+            match input {
+                TerminalInput::Write(data) => {
+                    let _ = channel.data(&data[..]).await;
+                }
+                TerminalInput::Resize { cols, rows } => {
+                    let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
+                }
+            }
+        }
+    };
+    tokio::pin!(input_loop);
     let exit_reason = loop {
         tokio::select! {
+            _ = &mut input_loop => break "Disconnect requested",
             Some(cmd) = rx.recv() => {
                 match cmd {
-                    SessionCommand::Write(data) => {
-                        let _ = channel.data(&data[..]).await;
-                    }
-                    SessionCommand::Resize { cols, rows } => {
-                        let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
-                    }
                     SessionCommand::SftpList { path, respond_to } => {
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
@@ -1308,7 +1328,11 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                     }
                 }
             }
-            result = channel.wait(), if terminal_output.len() < TERMINAL_OUTPUT_BATCH_BYTES => {
+            // 仅暂停 PTY 数据读取。等待期间仍然轮询写入、尺寸和断开等控制命令。
+            live = output_window.resume(), if output_window.paused() => {
+                if !live {break "Disconnect requested";}
+            }
+            result = reader.wait(), if !output_window.paused() && terminal_output.len() < TERMINAL_OUTPUT_BATCH_BYTES => {
                 if let Some(reason) = terminal_exit_reason(result.as_ref()) {
                     break reason;
                 }
@@ -1316,8 +1340,9 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                     terminal_output.extend_from_slice(data.as_ref());
                 }
             }
-            _ = terminal_output_interval.tick(), if !terminal_output.is_empty() => {
+            _ = terminal_output_interval.tick(), if !output_window.paused() && !terminal_output.is_empty() => {
                 emit_terminal_output_batch(
+                    &mut output_window,
                     &on_event,
                     &session_id,
                     &mut terminal_output,
@@ -1327,11 +1352,19 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
         }
     };
     let session_duration = connected_at.elapsed();
-    emit_terminal_output_batch(&on_event, &session_id, &mut terminal_output, true);
+    // 释放已经停止消费的读端，防止 russh 在满通道上等待而无法执行关闭。
+    drop(reader);
+    emit_terminal_output_batch(
+        &mut output_window,
+        &on_event,
+        &session_id,
+        &mut terminal_output,
+        true,
+    );
     close_all_tunnels(&tunnel_handles).await;
-    let _ = channel.eof().await;
-    let _ = channel.close().await;
     let _ = timeout(SSH_SHUTDOWN_OPERATION_TIMEOUT, async {
+        let _ = channel.eof().await;
+        let _ = channel.close().await;
         session
             .lock()
             .await

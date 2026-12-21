@@ -14,9 +14,11 @@ use uuid::Uuid;
 use crate::error::EngineError;
 use crate::proxy_backend::{BuiltinProxyBackend, ProxyBackend};
 use crate::session::{
-    ExpectedHostKey, SessionCommand, SessionHandle, SessionLoopRequest, run_session_loop,
+    ExpectedHostKey, SessionCommand, SessionHandle, SessionLoopRequest, TerminalInput,
+    run_session_loop,
 };
 use crate::ssh_transport::JumpHostSpec;
+use crate::terminal_output::OutputWindow;
 use crate::types::{
     EventCallback, HostProfile, ProxyRuntime, ProxySpec, Session, SessionKind, SessionState,
     SftpEntry, SftpProgress, SshTunnelRuntime, SshTunnelSpec, TerminalSize,
@@ -81,10 +83,16 @@ impl Engine {
         let auth_type = profile.auth_type;
         let sessions = Arc::clone(&self.sessions);
 
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(session_id.clone(), SessionHandle { tx });
+        let (output_ack, output_window) = OutputWindow::open();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        self.sessions.lock().unwrap().insert(
+            session_id.clone(),
+            SessionHandle {
+                tx,
+                input_tx,
+                output_ack,
+            },
+        );
 
         runtime.spawn(async move {
             let result = run_session_loop(SessionLoopRequest {
@@ -94,6 +102,8 @@ impl Engine {
                 jump_spec,
                 size,
                 rx,
+                input_rx,
+                output_window,
                 on_event: on_event_clone,
             })
             .await;
@@ -152,10 +162,23 @@ impl Engine {
             .get(session_id)
             .cloned()
             .ok_or_else(|| EngineError::new(SESSION_NOT_FOUND_CODE, "Session not found"))?;
-        handle.tx.send(SessionCommand::Write(data)).map_err(|_| {
-            EngineError::new(SESSION_COMMAND_FAILED_CODE, "Failed to send input data")
-        })?;
+        handle
+            .input_tx
+            .send(TerminalInput::Write(data))
+            .map_err(|_| {
+                EngineError::new(SESSION_COMMAND_FAILED_CODE, "Failed to send input data")
+            })?;
         Ok(())
+    }
+
+    /// 确认直接唤醒对应的输出窗口，不排在 SSH 写入和文件操作之后。
+    pub fn acknowledge_output(&self, session_id: &str, offset: u64) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(handle) = sessions.get(session_id) else {
+            return false;
+        };
+        handle.output_ack.acknowledge(offset);
+        true
     }
 
     /// 调整会话终端尺寸。
@@ -168,8 +191,8 @@ impl Engine {
             .cloned()
             .ok_or_else(|| EngineError::new(SESSION_NOT_FOUND_CODE, "Session not found"))?;
         handle
-            .tx
-            .send(SessionCommand::Resize { cols, rows })
+            .input_tx
+            .send(TerminalInput::Resize { cols, rows })
             .map_err(|_| {
                 EngineError::new(SESSION_COMMAND_FAILED_CODE, "Failed to resize terminal")
             })?;

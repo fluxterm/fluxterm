@@ -281,6 +281,7 @@ pub fn run() {
             ssh_disconnect,
             ssh_host_key_confirm,
             ssh_resize,
+            events::terminal_output_ack,
             ssh_write,
             ssh_write_binary,
             serial_port_list,
