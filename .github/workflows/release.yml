@@ -17,14 +17,14 @@ jobs:
     permissions:
       contents: write
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: ubuntu-22.04
+          - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
 
     runs-on: ${{ matrix.os }}
@@ -69,8 +69,8 @@ jobs:
           cache-all-crates: true
           cache-workspace-crates: true
 
-      - name: Install dependencies (ubuntu only)
-        if: matrix.os == 'ubuntu-22.04'
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxslt1.1 libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libasound2-dev
@@ -101,5 +101,8 @@ jobs:
           releaseDraft: true
           prerelease: ${{ steps.meta.outputs.prerelease }}
           tauriScript: pnpm
-          args: --target ${{ matrix.target }}
+          # RPM 的 Version 字段不允许连字符，Linux 预发布版仅构建 DEB 和 AppImage。
+          args: >-
+            --target ${{ matrix.target }}
+            ${{ runner.os == 'Linux' && steps.meta.outputs.prerelease == 'true' && '--bundles deb,appimage' || '' }}
           includeUpdaterJson: true
