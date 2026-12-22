@@ -463,7 +463,7 @@ fn emit_tunnel_update(on_event: &EventCallback, runtime: &SshTunnelRuntime) {
 
 async fn open_local_or_dynamic_tunnel(
     session_id: String,
-    session: Arc<Mutex<client::Handle<ClientHandler>>>,
+    session: Arc<client::Handle<ClientHandler>>,
     spec: SshTunnelSpec,
     on_event: EventCallback,
 ) -> Result<TunnelHandle, EngineError> {
@@ -556,10 +556,7 @@ async fn open_local_or_dynamic_tunnel(
                             g.active_connections = g.active_connections.saturating_add(1);
                             emit_tunnel_update(&on_event_for_conn, &g.clone());
                         }
-                        let channel = session_for_conn
-                            .lock()
-                            .await
-                            .channel_open_direct_tcpip(
+                        let channel = session_for_conn.channel_open_direct_tcpip(
                                 target_host.clone(),
                                 target_port as u32,
                                 peer_addr.ip().to_string(),
@@ -615,7 +612,7 @@ async fn open_local_or_dynamic_tunnel(
 
 async fn open_remote_tunnel(
     session_id: String,
-    session: Arc<Mutex<client::Handle<ClientHandler>>>,
+    session: Arc<client::Handle<ClientHandler>>,
     spec: SshTunnelSpec,
     remote_routes: Arc<RwLock<HashMap<u16, RemoteRoute>>>,
     remote_connection_tasks: RemoteConnectionTasks,
@@ -637,8 +634,6 @@ async fn open_remote_tunnel(
     )));
 
     let assigned_port = session
-        .lock()
-        .await
         .tcpip_forward(spec.bind_host.clone(), spec.bind_port as u32)
         .await
         .map_err(|err| {
@@ -704,8 +699,6 @@ async fn open_remote_tunnel(
         }
         let _ = timeout(SSH_SHUTDOWN_OPERATION_TIMEOUT, async {
             session
-                .lock()
-                .await
                 .cancel_tcpip_forward(spec.bind_host.clone(), bind_port as u32)
                 .await
         })
@@ -1026,7 +1019,10 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
         state: SessionState::Connected,
         error: None,
     });
-    let session = Arc::new(Mutex::new(session));
+    let session = Arc::new(session);
+    // 传输串行以限制通道占用和同名目标竞争，目录操作独立排队。
+    let transfers = Arc::new(Mutex::new(()));
+    let browsing = Arc::new(Mutex::new(()));
 
     // 传输任务使用 transfer_id 作为取消粒度；主循环只负责分发命令和置位取消标记，
     // 真正的读写执行发生在独立任务中，避免大文件传输期间无法响应取消请求。
@@ -1060,37 +1056,42 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
             Some(cmd) = rx.recv() => {
                 match cmd {
                     SessionCommand::SftpList { path, respond_to } => {
+                        let lane = Arc::clone(&browsing);
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
-                            let guard = session_handle.lock().await;
-                            let _ = respond_to.send(sftp_list(&guard, &path).await);
+                            let _permit = lane.lock().await;
+                            let _ = respond_to.send(sftp_list(&session_handle, &path).await);
                         });
                     }
                     SessionCommand::SftpStat { path, respond_to } => {
+                        let lane = Arc::clone(&browsing);
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
-                            let guard = session_handle.lock().await;
-                            let _ = respond_to.send(sftp_stat(&guard, &path).await);
+                            let _permit = lane.lock().await;
+                            let _ = respond_to.send(sftp_stat(&session_handle, &path).await);
                         });
                     }
                     SessionCommand::SftpHome { respond_to } => {
+                        let lane = Arc::clone(&browsing);
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
-                            let guard = session_handle.lock().await;
-                            let _ = respond_to.send(sftp_home(&guard).await);
+                            let _permit = lane.lock().await;
+                            let _ = respond_to.send(sftp_home(&session_handle).await);
                         });
                     }
                     SessionCommand::SftpResolvePath { path, respond_to } => {
+                        let lane = Arc::clone(&browsing);
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
-                            let guard = session_handle.lock().await;
-                            let _ = respond_to.send(sftp_resolve_path(&guard, &path).await);
+                            let _permit = lane.lock().await;
+                            let _ = respond_to.send(sftp_resolve_path(&session_handle, &path).await);
                         });
                     }
                     SessionCommand::SftpUpload { local_path, remote_path, respond_to } => {
                         let transfer_id = next_transfer_id();
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
+                        let lane = Arc::clone(&transfers);
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
@@ -1099,10 +1100,10 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         tokio::spawn(async move {
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
-                            let guard = session_handle.lock().await;
+                            let _permit = lane.lock().await;
                             let started = Instant::now();
                             let result = sftp_upload(
-                                &guard,
+                                &session_handle,
                                 SftpTransferIdentity {
                                     session_id: &session_id,
                                     transfer_id: &transfer_id,
@@ -1125,6 +1126,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let transfer_id = next_transfer_id();
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
+                        let lane = Arc::clone(&transfers);
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
@@ -1133,10 +1135,10 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         tokio::spawn(async move {
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
-                            let guard = session_handle.lock().await;
+                            let _permit = lane.lock().await;
                             let started = Instant::now();
                             let result = sftp_upload_paths(
-                                &guard,
+                                &session_handle,
                                 SftpTransferIdentity {
                                     session_id: &session_id,
                                     transfer_id: &transfer_id,
@@ -1159,6 +1161,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let transfer_id = next_transfer_id();
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
+                        let lane = Arc::clone(&transfers);
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
@@ -1167,10 +1170,10 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         tokio::spawn(async move {
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
-                            let guard = session_handle.lock().await;
+                            let _permit = lane.lock().await;
                             let started = Instant::now();
                             let result = sftp_download(
-                                &guard,
+                                &session_handle,
                                 SftpTransferIdentity {
                                     session_id: &session_id,
                                     transfer_id: &transfer_id,
@@ -1193,6 +1196,7 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let transfer_id = next_transfer_id();
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
+                        let lane = Arc::clone(&transfers);
                         let session_handle = Arc::clone(&session);
                         let session_id = session_id.clone();
                         let target_host = profile.host.clone();
@@ -1201,10 +1205,10 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         tokio::spawn(async move {
                             let (task_on_event, terminal_progress) =
                                 capture_terminal_sftp_progress(&on_event);
-                            let guard = session_handle.lock().await;
+                            let _permit = lane.lock().await;
                             let started = Instant::now();
                             let result = sftp_download_dir(
-                                &guard,
+                                &session_handle,
                                 SftpTransferIdentity {
                                     session_id: &session_id,
                                     transfer_id: &transfer_id,
@@ -1236,24 +1240,27 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                         let _ = respond_to.send(result.map(|_| ()));
                     }
                     SessionCommand::SftpRename { from, to, respond_to } => {
+                        let lane = Arc::clone(&browsing);
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
-                            let guard = session_handle.lock().await;
-                            let _ = respond_to.send(sftp_rename(&guard, &from, &to).await);
+                            let _permit = lane.lock().await;
+                            let _ = respond_to.send(sftp_rename(&session_handle, &from, &to).await);
                         });
                     }
                     SessionCommand::SftpRemove { path, respond_to } => {
+                        let lane = Arc::clone(&browsing);
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
-                            let guard = session_handle.lock().await;
-                            let _ = respond_to.send(sftp_remove(&guard, &path).await);
+                            let _permit = lane.lock().await;
+                            let _ = respond_to.send(sftp_remove(&session_handle, &path).await);
                         });
                     }
                     SessionCommand::SftpMkdir { path, respond_to } => {
+                        let lane = Arc::clone(&browsing);
                         let session_handle = Arc::clone(&session);
                         tokio::spawn(async move {
-                            let guard = session_handle.lock().await;
-                            let _ = respond_to.send(sftp_mkdir(&guard, &path).await);
+                            let _permit = lane.lock().await;
+                            let _ = respond_to.send(sftp_mkdir(&session_handle, &path).await);
                         });
                     }
                     SessionCommand::TunnelOpen { spec, respond_to } => {
@@ -1354,8 +1361,6 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
         let _ = channel.eof().await;
         let _ = channel.close().await;
         session
-            .lock()
-            .await
             .disconnect(
                 russh::Disconnect::ByApplication,
                 "FluxTerm session ended",

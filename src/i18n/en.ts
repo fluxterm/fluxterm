@@ -987,6 +987,8 @@ export const enUsTranslations = {
   "sftp.pathSync.disabled": "Sync disabled",
   "sftp.empty": "Folder is empty",
   "sftp.emptyUnavailable": "No available file manager",
+  "sftp.rejected": "The server rejected the SFTP request",
+  "sftp.loadFailed": "Failed to load directory. Try again.",
   "sftp.checking": "Checking SFTP",
   "sftp.disabled": "SFTP disabled",
   "sftp.unsupported": "SFTP unsupported for this session",
@@ -1063,7 +1065,7 @@ export const enUsTranslations = {
   "log.event.downloadCancelled": "Download cancelled: {name}",
   "log.event.downloadPartial":
     "Download finished: {name}, {failed} items failed",
-  "log.event.sftpUnsupported": "SFTP unsupported for this session",
+  "log.event.sftpUnsupported": "The server rejected the SFTP request",
   "messages.missingHostUser": "Please enter host and username",
   "messages.connecting": "Connecting...",
   "messages.connectFailed": "Connection failed",

@@ -26,6 +26,8 @@ type TooltipProps = {
   delayMs?: number;
   /** 是否禁用 Tooltip。 */
   disabled?: boolean;
+  /** 仅在直接子元素发生横向溢出时展示全文。 */
+  overflowOnly?: boolean;
   /** 追加到气泡上的样式类。 */
   bubbleClassName?: string;
 };
@@ -50,6 +52,7 @@ export default function Tooltip({
   offset = 8,
   delayMs = 240,
   disabled = false,
+  overflowOnly = false,
   bubbleClassName,
 }: TooltipProps) {
   const [open, setOpen] = useState(false);
@@ -162,6 +165,9 @@ export default function Tooltip({
 
   function handleShow() {
     if (disabled || !hasContent) return;
+    const child = targetRef.current?.firstElementChild;
+    if (overflowOnly && (!child || child.scrollWidth <= child.clientWidth))
+      return;
     clearOpenTimer();
     openTimerRef.current = window.setTimeout(() => {
       setOpen(true);

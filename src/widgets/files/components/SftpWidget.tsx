@@ -257,6 +257,7 @@ export default function SftpWidget({
   const showSftpDisabled = isRemoteSession && sftpAvailability === "disabled";
   const showSftpUnsupported =
     isRemoteSession && sftpAvailability === "unsupported";
+  const showFailure = isRemoteSession && sftpAvailability === "failed";
   const interactionsDisabled =
     showUnavailable || showSftpDisabled || showSftpUnsupported;
   const dropEnabled = !interactionsDisabled && isRemote && !!currentPath;
@@ -528,6 +529,19 @@ export default function SftpWidget({
           </div>
         )}
       </div>
+      {(showSftpUnsupported || showFailure) && (
+        <div className="empty-hint" role="alert" data-ui="sftp-load-error">
+          {t(showSftpUnsupported ? "sftp.rejected" : "sftp.loadFailed")}
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => onRefresh()}
+            aria-label={t("actions.refresh")}
+          >
+            <FiRefreshCw />
+          </Button>
+        </div>
+      )}
       <div className="sftp-list">
         {!interactionsDisabled && (
           <div className="sftp-table-header-shell">
@@ -574,7 +588,13 @@ export default function SftpWidget({
                     >
                       <iconMeta.Icon />
                     </span>
-                    <span className="sftp-entry-name-text">{entry.name}</span>
+                    <Tooltip
+                      content={entry.name}
+                      overflowOnly
+                      bubbleClassName="sftp-name-tooltip"
+                    >
+                      <span className="sftp-entry-name-text">{entry.name}</span>
+                    </Tooltip>
                   </span>
                   <span className="sftp-cell">
                     {entry.mtime ? formatTime(entry.mtime, locale) : "-"}
@@ -608,12 +628,12 @@ export default function SftpWidget({
           {isRemoteSession && sftpAvailability === "checking" && (
             <div className="empty-hint">{t("sftp.checking")}</div>
           )}
-          {showSftpUnsupported && (
-            <div className="empty-hint">{t("sftp.unsupported")}</div>
-          )}
-          {!interactionsDisabled && !visibleEntries.length && (
-            <div className="empty-hint">{t("sftp.empty")}</div>
-          )}
+          {!interactionsDisabled &&
+            !showFailure &&
+            (!isRemoteSession || sftpAvailability !== "checking") &&
+            !visibleEntries.length && (
+              <div className="empty-hint">{t("sftp.empty")}</div>
+            )}
         </div>
       </div>
       {dropState !== "idle" && (

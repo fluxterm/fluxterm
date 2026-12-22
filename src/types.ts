@@ -341,6 +341,7 @@ export type ProxyRuntime = {
 
 /** SFTP 可用性状态。 */
 export type SftpAvailability =
+  | "failed"
   | "ready"
   | "checking"
   | "disabled"

@@ -358,7 +358,13 @@
   min-width: 0;
 }
 
+.sftp-name-tooltip {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .sftp-entry-name-text {
+  display: block;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

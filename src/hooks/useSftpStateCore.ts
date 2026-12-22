@@ -2,7 +2,7 @@
  * SFTP 状态核心 Hook。
  * 职责：维护目录视图、传输进度与文件操作流程。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { CreateAppEventInput } from "@/features/events/core/appEvents";
 import type { Translate, TranslationKey } from "@/i18n";
@@ -14,6 +14,10 @@ import type {
   Session,
   SessionStateUi,
 } from "@/types";
+import {
+  DirectoryRequests,
+  directoryFailure,
+} from "@/features/sftp/core/directoryRequests";
 import { normalizeLocalPath } from "@/features/sftp/core/path";
 import { extractErrorMessage } from "@/shared/errors/appError";
 import {
@@ -91,7 +95,15 @@ export default function useSftpState({
   const [availabilityBySession, setAvailabilityBySession] = useState<
     Record<string, SftpAvailability>
   >({});
-  const unsupportedLoggedRef = useRef<Record<string, boolean>>({});
+  const [requests] = useState(() => new DirectoryRequests());
+  const retryTargets = useRef(
+    new Map<string, { path: string; resolve: boolean }>(),
+  );
+  const currentView = useRef<{
+    sessionId: string | null;
+    path: string;
+    pending: boolean;
+  }>({ sessionId: null, path: "", pending: false });
   const runningTransfersByIdRef = useRef<RunningSftpTransfers>({});
   const clearFileViewRef = useRef<(sessionId: string) => void>(() => {});
   const loadHomePathRef = useRef<(sessionId?: string | null) => Promise<void>>(
@@ -198,117 +210,122 @@ export default function useSftpState({
     updateFileView(sessionId, "", []);
   }
 
-  function isSftpInitUnsupported(error: unknown) {
-    const code =
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      typeof (error as { code?: unknown }).code === "string"
-        ? (error as { code: string }).code
-        : "";
-    return code === "sftp_init_failed";
-  }
+  // 切换会话、断线或隐藏组件时，使旧请求失效，避免迟到的响应恢复旧视图。
+  useLayoutEffect(() => {
+    const retries = retryTargets.current;
+    currentView.current = {
+      sessionId: activeSessionId,
+      path: "",
+      pending: false,
+    };
+    return () => {
+      if (activeSessionId) {
+        requests.invalidate(activeSessionId);
+        retries.delete(activeSessionId);
+      }
+      currentView.current.sessionId = null;
+    };
+  }, [activeSessionId, activeSessionState, active, enabled, requests]);
 
-  function markUnsupported(sessionId: string, error: unknown) {
-    setSessionAvailability(sessionId, "unsupported");
-    clearFileView(sessionId);
-    // 服务器不支持 SFTP 时，只在当前会话首次失败时记录一次，
-    // 后续直接保持 unsupported 状态，避免自动初始化反复刷日志。
-    if (!unsupportedLoggedRef.current[sessionId]) {
-      unsupportedLoggedRef.current[sessionId] = true;
+  useLayoutEffect(() => {
+    currentView.current.path = currentPath;
+  }, [currentPath, activeSessionId, activeSessionState, active, enabled]);
+
+  /** 路径解析和列表读取共用一次请求标识，只有最新请求可以发布结果。 */
+  async function readDirectory(
+    sessionId: string,
+    path: string,
+    resolve: boolean,
+  ) {
+    const local = isLocalSession(sessionId);
+    const latest = requests.begin(sessionId);
+    if (
+      !local &&
+      (!enabled ||
+        !active ||
+        sessionStatesRef.current[sessionId] !== "connected")
+    ) {
+      setSessionAvailability(sessionId, "disabled");
+      clearFileView(sessionId);
+      return;
+    }
+    const view = currentView.current;
+    if (view.sessionId === sessionId) view.pending = true;
+    if (!local && !view.path) setSessionAvailability(sessionId, "checking");
+    try {
+      let target = path;
+      if (local) {
+        target = normalizeLocalPath(
+          resolve && !path ? await localHome() : path,
+        );
+      } else if (!path.trim()) {
+        target = await sftpHome(sessionId);
+      } else if (resolve) {
+        target = await sftpResolvePath(sessionId, path);
+      }
+      if (!latest()) return;
+      const list = local
+        ? await localList(target)
+        : await sftpList(sessionId, target);
+      if (!latest()) return;
+      retryTargets.current.delete(sessionId);
+      if (view.sessionId === sessionId) view.path = target;
+      updateFileView(sessionId, target, list);
+      setSessionAvailability(sessionId, "ready");
+    } catch (error) {
+      if (!latest()) return;
+      if (local) throw error;
+      const rejected = directoryFailure(error) === "unsupported";
+      retryTargets.current.set(sessionId, { path, resolve });
+      setSessionAvailability(sessionId, rejected ? "unsupported" : "failed");
       appendAppEvent({
         scope: "sftp",
-        type: "sftp.unsupported",
+        type: rejected ? "sftp.unsupported" : "sftp.directory.failed",
         level: "error",
         status: "failed",
         sessionId,
         profileId: activeSessionProfile?.id ?? null,
-        titleKey: "log.event.sftpUnsupported",
-        details: {
-          host: activeSessionProfile?.host ?? null,
-          port: activeSessionProfile?.port ?? null,
-          message: extractErrorMessage(error),
-        },
+        titleKey: rejected
+          ? "log.event.sftpUnsupported"
+          : "error.sftp.operationFailed",
+        details: { message: extractErrorMessage(error) },
       });
+    } finally {
+      if (latest() && view.sessionId === sessionId) view.pending = false;
     }
   }
 
-  async function refreshList(path = currentPath, sessionId = activeSessionId) {
+  /** 手动重试沿用失败时的路径，首次加载失败时重新查询主目录。 */
+  async function refreshList(path?: string, sessionId = activeSessionId) {
     if (!sessionId) return;
-    if (isLocalSession(sessionId)) {
-      setSessionAvailability(sessionId, "ready");
-      const normalizedPath = normalizeLocalPath(path);
-      const list = await localList(normalizedPath);
-      updateFileView(sessionId, normalizedPath, list);
-      return;
-    }
-    if (!enabled || !active) {
-      setSessionAvailability(sessionId, "disabled");
-      clearFileView(sessionId);
-      return;
-    }
-    if (availabilityBySession[sessionId] === "unsupported") {
-      clearFileView(sessionId);
-      return;
-    }
-    if (sessionStatesRef.current[sessionId] !== "connected") {
-      clearFileView(sessionId);
-      return;
-    }
-    // 远端目录不能为空。连接建立初期 currentPath 可能还是空串，此时先回退到 home，
-    // 避免向后端发送 read_dir("") 导致无意义的 No such file 告警。
-    if (!path.trim()) {
-      await loadHomePath(sessionId);
-      return;
-    }
-    try {
-      const list = await sftpList(sessionId, path);
-      setSessionAvailability(sessionId, "ready");
-      updateFileView(sessionId, path, list);
-    } catch (error) {
-      if (isSftpInitUnsupported(error)) {
-        markUnsupported(sessionId, error);
-        return;
-      }
-      throw error;
-    }
+    const retry =
+      path === undefined ? retryTargets.current.get(sessionId) : undefined;
+    await readDirectory(
+      sessionId,
+      path ?? retry?.path ?? currentPath,
+      retry?.resolve ?? false,
+    );
   }
 
+  /** 写操作结束后仅更新仍在浏览的目录，不打断后续导航。 */
+  async function refreshAfterWrite() {
+    const view = currentView.current;
+    if (
+      !activeSessionId ||
+      view.sessionId !== activeSessionId ||
+      view.pending ||
+      view.path !== currentPath ||
+      !active ||
+      !currentPath ||
+      retryTargets.current.has(activeSessionId)
+    )
+      return;
+    await readDirectory(activeSessionId, currentPath, false);
+  }
+
+  /** 在当前会话第一次显示时读取主目录。 */
   async function loadHomePath(sessionId = activeSessionId) {
-    if (!sessionId) return;
-    if (isLocalSession(sessionId)) {
-      setSessionAvailability(sessionId, "ready");
-      const home = await localHome();
-      await refreshList(home, sessionId);
-      return;
-    }
-    if (!enabled || !active) {
-      setSessionAvailability(sessionId, "disabled");
-      clearFileView(sessionId);
-      return;
-    }
-    if (availabilityBySession[sessionId] === "unsupported") {
-      clearFileView(sessionId);
-      return;
-    }
-    if (sessionStatesRef.current[sessionId] !== "connected") {
-      clearFileView(sessionId);
-      return;
-    }
-    // 远端会话开始初始化 SFTP 但尚未拿到结果前，先标记为 checking，
-    // 让文件面板和联动图标都能显示“正在检测”而不是误导成空目录或已可用。
-    setSessionAvailability(sessionId, "checking");
-    try {
-      const home = await sftpHome(sessionId);
-      setSessionAvailability(sessionId, "ready");
-      await refreshList(home, sessionId);
-    } catch (error) {
-      if (isSftpInitUnsupported(error)) {
-        markUnsupported(sessionId, error);
-        return;
-      }
-      throw error;
-    }
+    if (sessionId) await readDirectory(sessionId, "", true);
   }
 
   useEffect(() => {
@@ -316,33 +333,9 @@ export default function useSftpState({
     loadHomePathRef.current = loadHomePath;
   });
 
+  /** 用户导航和终端联动均通过同一条路径解析流程。 */
   async function openRemoteDir(path: string) {
-    if (!activeSessionId) return;
-    if (isLocalSession(activeSessionId)) {
-      await refreshList(path, activeSessionId);
-      return;
-    }
-    if (!enabled || !active) {
-      setSessionAvailability(activeSessionId, "disabled");
-      clearFileView(activeSessionId);
-      return;
-    }
-    if (availabilityBySession[activeSessionId] === "unsupported") {
-      clearFileView(activeSessionId);
-      return;
-    }
-    setSessionAvailability(activeSessionId, "checking");
-    try {
-      const resolvedPath = await sftpResolvePath(activeSessionId, path);
-      setSessionAvailability(activeSessionId, "ready");
-      await refreshList(resolvedPath, activeSessionId);
-    } catch (error) {
-      if (isSftpInitUnsupported(error)) {
-        markUnsupported(activeSessionId, error);
-        return;
-      }
-      throw error;
-    }
+    if (activeSessionId) await readDirectory(activeSessionId, path, true);
   }
 
   async function uploadFile() {
@@ -368,7 +361,7 @@ export default function useSftpState({
         [file],
         currentPath,
       );
-      await refreshList();
+      await refreshAfterWrite();
       setBusyMessage(null);
       if (transferProgress.status === "cancelled") {
         appendTransferEvent({
@@ -439,7 +432,7 @@ export default function useSftpState({
         normalizedPaths,
         currentPath,
       );
-      await refreshList();
+      await refreshAfterWrite();
       setBusyMessage(null);
       if (transferProgress.status === "cancelled") {
         appendTransferEvent({
@@ -643,7 +636,7 @@ export default function useSftpState({
       ? `${currentPath}${name}`
       : `${currentPath}/${name}`;
     await sftpMkdir(activeSession.sessionId, path);
-    await refreshList();
+    await refreshAfterWrite();
   }
 
   async function rename(entry: SftpEntry, name: string) {
@@ -653,20 +646,22 @@ export default function useSftpState({
     const base = currentPath.endsWith("/") ? currentPath : `${currentPath}/`;
     const to = `${base}${name}`;
     await sftpRename(activeSession.sessionId, entry.path, to);
-    await refreshList();
+    await refreshAfterWrite();
   }
 
   async function remove(entry: SftpEntry) {
     if (!activeSession) return;
     if (!enabled && !isLocalSession(activeSession.sessionId)) return;
     await sftpRemove(activeSession.sessionId, entry.path);
-    await refreshList();
+    await refreshAfterWrite();
   }
 
   useEffect(() => {
     if (!activeSessionId) return;
     if ((!enabled || !active) && !activeSessionIsLocal) {
+      const latest = requests.begin(activeSessionId);
       queueMicrotask(() => {
+        if (!latest()) return;
         setSessionAvailability(activeSessionId, "disabled");
         clearFileViewRef.current(activeSessionId);
       });
@@ -685,6 +680,7 @@ export default function useSftpState({
   }, [
     active,
     activeFileView?.path,
+    requests,
     activeSessionId,
     activeSessionIsLocal,
     activeSessionState,
@@ -711,7 +707,7 @@ export default function useSftpState({
     };
   }, []);
 
-  // 会话建立后的目录初始化统一走 loadHomePath -> refreshList(home) 这条链路，
+  // 会话建立后的目录初始化统一走 loadHomePath -> readDirectory 这条链路，
   // 不能再额外监听 currentPath 自动 refresh，否则首连时会把同一路径重复 list 一次。
 
   return {

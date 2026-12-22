@@ -9,6 +9,7 @@
 //! 传输终态统一由会话层合并任务结果与进度后记录。此处只记录内部阶段与独立文件操作，
 //! 不输出路径和文件名。
 const SFTP_DOWNLOAD_FAILED_CODE: &str = "sftp_download_failed";
+const SFTP_INIT_TIMEOUT_CODE: &str = "sftp_init_timeout";
 const SFTP_INIT_FAILED_CODE: &str = "sftp_init_failed";
 const SFTP_LIST_FAILED_CODE: &str = "sftp_list_failed";
 const SFTP_MKDIR_FAILED_CODE: &str = "sftp_mkdir_failed";
@@ -167,7 +168,9 @@ struct PipelineEmitContext {
 }
 
 /// 批量任务 worker 并发数。
-const BATCH_WORKER_COUNT: usize = 8;
+// 为终端、目录扫描和交互式浏览预留通道，限制扫描领先传输的任务数量。
+const BATCH_WORKER_COUNT: usize = 6;
+const TASK_QUEUE_CAPACITY: usize = 64;
 /// SFTP 初始化单阶段超时，避免不支持服务端长时间阻塞会话命令分发。
 const SFTP_INIT_STAGE_TIMEOUT_MS: u64 = 1200;
 /// 单文件上传分块并发写窗口。
@@ -189,7 +192,7 @@ struct DownloadScanContext<'a> {
     sftp: &'a SftpSession,
     remote_root: &'a str,
     local_root: &'a Path,
-    tx: &'a mpsc::UnboundedSender<DownloadPipelineTask>,
+    tx: &'a mpsc::Sender<DownloadPipelineTask>,
     state: &'a Arc<Mutex<PipelineProgressState>>,
     emit_context: &'a PipelineEmitContext,
     cancel_flag: &'a AtomicBool,
@@ -648,7 +651,7 @@ pub(crate) async fn sftp_upload_paths(
     );
     log_line!(Debug, "sftp", "Starting batch upload");
 
-    let (task_tx, task_rx) = mpsc::unbounded_channel::<UploadPipelineTask>();
+    let (task_tx, task_rx) = mpsc::channel::<UploadPipelineTask>(TASK_QUEUE_CAPACITY);
     let task_rx = Arc::new(TokioMutex::new(task_rx));
     let remote_dir_cache = Arc::new(TokioMutex::new(HashSet::<String>::from([
         "/".to_string(),
@@ -667,38 +670,49 @@ pub(crate) async fn sftp_upload_paths(
         ));
     }
 
-    for root in &local_roots {
-        if is_transfer_cancelled(cancel_flag) {
-            break;
-        }
-        if let Err(err) = stream_local_upload_tasks(
-            root,
-            remote_dir,
-            &task_tx,
-            &state,
-            &emit_context,
-            cancel_flag,
-        ) {
-            log_line!(
-                Debug,
-                "sftp",
-                "Failed to scan upload source{}",
-                err.log_cause()
-            );
-            pipeline_discover_failed_item(&state, &emit_context);
-        }
-    }
-    drop(task_tx);
-    let mut worker_failed = false;
-    while let Some(result) = workers.next().await {
-        match result {
-            Ok(()) => {}
-            Err(err) => {
-                worker_failed = true;
-                log_line!(Debug, "sftp", "Upload worker failed{}", err.log_cause());
+    // 仅工作协程保留接收端，全部退出时唤醒等待队列容量的扫描协程。
+    drop(task_rx);
+    let scan = async {
+        for root in &local_roots {
+            if is_transfer_cancelled(cancel_flag) {
+                break;
+            }
+            if let Err(err) = stream_local_upload_tasks(
+                root,
+                remote_dir,
+                &task_tx,
+                &state,
+                &emit_context,
+                cancel_flag,
+            )
+            .await
+            {
+                log_line!(
+                    Debug,
+                    "sftp",
+                    "Failed to scan upload source{}",
+                    err.log_cause()
+                );
+                pipeline_discover_failed_item(&state, &emit_context);
             }
         }
-    }
+        drop(task_tx);
+    };
+    let consume = async {
+        let mut worker_failed = false;
+        while let Some(result) = workers.next().await {
+            match result {
+                Ok(()) => {}
+                Err(err) => {
+                    worker_failed = true;
+                    log_line!(Debug, "sftp", "Upload worker failed{}", err.log_cause());
+                }
+            }
+        }
+
+        worker_failed
+    };
+    let (_, worker_failed) = tokio::join!(scan, consume);
 
     if is_transfer_cancelled(cancel_flag) {
         finalize_pipeline_state(&state, &emit_context, SftpTransferStatus::Cancelled);
@@ -940,10 +954,10 @@ async fn ensure_remote_parent_dirs_raw(
 }
 
 /// 将本地目录树流式转换为上传任务并推送到队列。
-fn stream_local_upload_tasks(
+async fn stream_local_upload_tasks(
     root: &Path,
     remote_dir: &str,
-    tx: &mpsc::UnboundedSender<UploadPipelineTask>,
+    tx: &mpsc::Sender<UploadPipelineTask>,
     state: &Arc<Mutex<PipelineProgressState>>,
     emit_context: &PipelineEmitContext,
     cancel_flag: &AtomicBool,
@@ -983,6 +997,7 @@ fn stream_local_upload_tasks(
             remote_path: remote_root,
             display_name: root_name,
         })
+        .await
         .map_err(|err| {
             EngineError::with_detail(
                 SFTP_UPLOAD_FAILED_CODE,
@@ -1006,6 +1021,7 @@ fn stream_local_upload_tasks(
         remote_dir: remote_root.clone(),
         display_name: root_name.clone(),
     })
+    .await
     .map_err(|err| {
         EngineError::with_detail(
             SFTP_UPLOAD_FAILED_CODE,
@@ -1063,6 +1079,7 @@ fn stream_local_upload_tasks(
                     remote_dir: remote_join(&remote_root, &relative),
                     display_name: relative,
                 })
+                .await
                 .map_err(|err| {
                     EngineError::with_detail(
                         SFTP_UPLOAD_FAILED_CODE,
@@ -1079,6 +1096,7 @@ fn stream_local_upload_tasks(
                     remote_path: remote_join(&remote_root, &relative),
                     display_name: relative,
                 })
+                .await
                 .map_err(|err| {
                     EngineError::with_detail(
                         SFTP_UPLOAD_FAILED_CODE,
@@ -1138,6 +1156,7 @@ async fn stream_remote_download_tasks(
                     .send(DownloadPipelineTask::CreateLocalDir {
                         local_path: next_local,
                     })
+                    .await
                     .map_err(|err| {
                         EngineError::with_detail(
                             SFTP_DOWNLOAD_FAILED_CODE,
@@ -1155,6 +1174,7 @@ async fn stream_remote_download_tasks(
                         local_path: next_local,
                         display_name: next_relative,
                     })
+                    .await
                     .map_err(|err| {
                         EngineError::with_detail(
                             SFTP_DOWNLOAD_FAILED_CODE,
@@ -1171,7 +1191,7 @@ async fn stream_remote_download_tasks(
 /// 批量上传 worker：消费任务队列并执行目录创建/文件上传。
 async fn upload_pipeline_worker(
     session: &client::Handle<super::session::ClientHandler>,
-    task_rx: Arc<TokioMutex<mpsc::UnboundedReceiver<UploadPipelineTask>>>,
+    task_rx: Arc<TokioMutex<mpsc::Receiver<UploadPipelineTask>>>,
     remote_dir_cache: Arc<TokioMutex<HashSet<String>>>,
     state: Arc<Mutex<PipelineProgressState>>,
     emit_context: PipelineEmitContext,
@@ -1264,7 +1284,7 @@ async fn upload_pipeline_worker(
 /// 目录下载 worker：消费任务队列并执行本地目录创建/文件下载。
 async fn download_pipeline_worker(
     session: &client::Handle<super::session::ClientHandler>,
-    task_rx: Arc<TokioMutex<mpsc::UnboundedReceiver<DownloadPipelineTask>>>,
+    task_rx: Arc<TokioMutex<mpsc::Receiver<DownloadPipelineTask>>>,
     state: Arc<Mutex<PipelineProgressState>>,
     emit_context: PipelineEmitContext,
     cancel_flag: &AtomicBool,
@@ -1548,7 +1568,7 @@ pub(crate) async fn sftp_download_dir(
     );
     log_line!(Debug, "sftp", "Starting directory download");
 
-    let (task_tx, task_rx) = mpsc::unbounded_channel::<DownloadPipelineTask>();
+    let (task_tx, task_rx) = mpsc::channel::<DownloadPipelineTask>(TASK_QUEUE_CAPACITY);
     let task_rx = Arc::new(TokioMutex::new(task_rx));
     let mut workers = FuturesUnordered::new();
     for _ in 0..BATCH_WORKER_COUNT {
@@ -1561,9 +1581,12 @@ pub(crate) async fn sftp_download_dir(
         ));
     }
 
-    if let Err(err) = task_tx.send(DownloadPipelineTask::CreateLocalDir {
-        local_path: root_path.clone(),
-    }) {
+    if let Err(err) = task_tx
+        .send(DownloadPipelineTask::CreateLocalDir {
+            local_path: root_path.clone(),
+        })
+        .await
+    {
         return Err(EngineError::with_detail(
             SFTP_DOWNLOAD_FAILED_CODE,
             "Failed to schedule local directory creation",
@@ -1571,35 +1594,44 @@ pub(crate) async fn sftp_download_dir(
         ));
     }
 
-    let scan_ctx = DownloadScanContext {
-        sftp: &sftp,
-        remote_root: remote_path.trim_end_matches('/'),
-        local_root: &root_path,
-        tx: &task_tx,
-        state: &state,
-        emit_context: &emit_context,
-        cancel_flag,
+    // 仅工作协程保留接收端，全部退出时唤醒等待队列容量的扫描协程。
+    drop(task_rx);
+    let scan = async {
+        let scan_ctx = DownloadScanContext {
+            sftp: &sftp,
+            remote_root: remote_path.trim_end_matches('/'),
+            local_root: &root_path,
+            tx: &task_tx,
+            state: &state,
+            emit_context: &emit_context,
+            cancel_flag,
+        };
+        if let Err(err) = stream_remote_download_tasks(&scan_ctx, "").await {
+            log_line!(
+                Debug,
+                "sftp",
+                "Failed to scan remote directory{}",
+                err.log_cause()
+            );
+            pipeline_discover_failed_item(&state, &emit_context);
+        }
+        drop(task_tx);
     };
-    if let Err(err) = stream_remote_download_tasks(&scan_ctx, "").await {
-        log_line!(
-            Debug,
-            "sftp",
-            "Failed to scan remote directory{}",
-            err.log_cause()
-        );
-        pipeline_discover_failed_item(&state, &emit_context);
-    }
-    drop(task_tx);
-    let mut worker_failed = false;
-    while let Some(result) = workers.next().await {
-        match result {
-            Ok(()) => {}
-            Err(err) => {
-                worker_failed = true;
-                log_line!(Debug, "sftp", "Download worker failed{}", err.log_cause());
+    let consume = async {
+        let mut worker_failed = false;
+        while let Some(result) = workers.next().await {
+            match result {
+                Ok(()) => {}
+                Err(err) => {
+                    worker_failed = true;
+                    log_line!(Debug, "sftp", "Download worker failed{}", err.log_cause());
+                }
             }
         }
-    }
+
+        worker_failed
+    };
+    let (_, worker_failed) = tokio::join!(scan, consume);
 
     if is_transfer_cancelled(cancel_flag) {
         finalize_pipeline_state(&state, &emit_context, SftpTransferStatus::Cancelled);
@@ -2251,19 +2283,20 @@ fn log_channel_failure(error: &EngineError) {
     );
 }
 
-/// 打开 SFTP 子系统会话。
-async fn open_sftp(
+/// 等待服务端明确答复，避免将通道资源不足、断线或超时误判为拒绝子系统。
+async fn open_sftp_channel(
     session: &client::Handle<super::session::ClientHandler>,
-) -> Result<SftpSession, EngineError> {
-    let channel = timeout(
+    mode: &'static str,
+) -> Result<russh::Channel<client::Msg>, EngineError> {
+    let mut channel = timeout(
         Duration::from_millis(SFTP_INIT_STAGE_TIMEOUT_MS),
         session.channel_open_session(),
     )
     .await
     .map_err(|_| {
-        log_sftp_init_timeout("channel_open_session", "session");
+        log_sftp_init_timeout("channel_open_session", mode);
         EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
+            SFTP_INIT_TIMEOUT_CODE,
             "Timed out while opening the SFTP channel",
             format!(
                 "stage=channel_open_session timeout={}ms",
@@ -2278,29 +2311,56 @@ async fn open_sftp(
             err.to_string(),
         )
     })?;
-    timeout(
-        Duration::from_millis(SFTP_INIT_STAGE_TIMEOUT_MS),
-        channel.request_subsystem(true, "sftp"),
-    )
+    timeout(Duration::from_millis(SFTP_INIT_STAGE_TIMEOUT_MS), async {
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|err| {
+                EngineError::with_detail(
+                    SFTP_INIT_FAILED_CODE,
+                    "Failed to request the SFTP subsystem",
+                    err.to_string(),
+                )
+            })?;
+        loop {
+            match channel.wait().await {
+                Some(russh::ChannelMsg::Success) => return Ok(()),
+                Some(russh::ChannelMsg::Failure) => {
+                    return Err(EngineError::new(
+                        "sftp_subsystem_rejected",
+                        "Server rejected the SFTP subsystem",
+                    ));
+                }
+                None | Some(russh::ChannelMsg::Close | russh::ChannelMsg::Eof) => {
+                    return Err(EngineError::new(
+                        SFTP_INIT_FAILED_CODE,
+                        "SFTP channel closed during initialization",
+                    ));
+                }
+                _ => continue,
+            }
+        }
+    })
     .await
     .map_err(|_| {
-        log_sftp_init_timeout("request_subsystem", "session");
+        log_sftp_init_timeout("request_subsystem", mode);
         EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
+            SFTP_INIT_TIMEOUT_CODE,
             "Timed out while requesting the SFTP subsystem",
             format!(
                 "stage=request_subsystem timeout={}ms",
                 SFTP_INIT_STAGE_TIMEOUT_MS
             ),
         )
-    })?
-    .map_err(|err| {
-        EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
-            "Failed to request the SFTP subsystem",
-            err.to_string(),
-        )
-    })?;
+    })??;
+    Ok(channel)
+}
+
+/// 打开 SFTP 子系统会话。
+async fn open_sftp(
+    session: &client::Handle<super::session::ClientHandler>,
+) -> Result<SftpSession, EngineError> {
+    let channel = open_sftp_channel(session, "session").await?;
     let stream = channel.into_stream();
     timeout(
         Duration::from_millis(SFTP_INIT_STAGE_TIMEOUT_MS),
@@ -2310,7 +2370,7 @@ async fn open_sftp(
     .map_err(|_| {
         log_sftp_init_timeout("sftp_session_new", "session");
         EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
+            SFTP_INIT_TIMEOUT_CODE,
             "Timed out while initializing SFTP",
             format!(
                 "stage=sftp_session_new timeout={}ms",
@@ -2331,52 +2391,7 @@ async fn open_sftp(
 async fn open_raw_sftp(
     session: &client::Handle<super::session::ClientHandler>,
 ) -> Result<(Arc<RawSftpSession>, RawSftpLimits), EngineError> {
-    let channel = timeout(
-        Duration::from_millis(SFTP_INIT_STAGE_TIMEOUT_MS),
-        session.channel_open_session(),
-    )
-    .await
-    .map_err(|_| {
-        log_sftp_init_timeout("channel_open_session", "raw");
-        EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
-            "Timed out while opening the SFTP channel",
-            format!(
-                "stage=channel_open_session timeout={}ms",
-                SFTP_INIT_STAGE_TIMEOUT_MS
-            ),
-        )
-    })?
-    .map_err(|err| {
-        EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
-            "Failed to open the SFTP channel",
-            err.to_string(),
-        )
-    })?;
-    timeout(
-        Duration::from_millis(SFTP_INIT_STAGE_TIMEOUT_MS),
-        channel.request_subsystem(true, "sftp"),
-    )
-    .await
-    .map_err(|_| {
-        log_sftp_init_timeout("request_subsystem", "raw");
-        EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
-            "Timed out while requesting the SFTP subsystem",
-            format!(
-                "stage=request_subsystem timeout={}ms",
-                SFTP_INIT_STAGE_TIMEOUT_MS
-            ),
-        )
-    })?
-    .map_err(|err| {
-        EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
-            "Failed to request the SFTP subsystem",
-            err.to_string(),
-        )
-    })?;
+    let channel = open_sftp_channel(session, "raw").await?;
     let stream = channel.into_stream();
     let mut raw = RawSftpSession::new(stream);
     let version = timeout(
@@ -2387,7 +2402,7 @@ async fn open_raw_sftp(
     .map_err(|_| {
         log_sftp_init_timeout("raw_init", "raw");
         EngineError::with_detail(
-            SFTP_INIT_FAILED_CODE,
+            SFTP_INIT_TIMEOUT_CODE,
             "Timed out while initializing SFTP",
             format!("stage=raw_init timeout={}ms", SFTP_INIT_STAGE_TIMEOUT_MS),
         )
@@ -2455,6 +2470,55 @@ mod tests {
 
     fn temporary_test_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("fluxterm-sftp-{name}-{}", Uuid::new_v4()))
+    }
+
+    /// 目录任务超过队列容量时，消费者能在扫描结束前取到任务，退出也不会挂住扫描。
+    #[tokio::test]
+    async fn upload_scan_obeys_backpressure_and_receiver_shutdown() {
+        let root = temporary_test_path("queue");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file.txt"), b"test").unwrap();
+        let context = PipelineEmitContext {
+            session_id: "session".into(),
+            transfer_id: "transfer".into(),
+            op: SftpProgressOp::Upload,
+            kind: SftpTransferKind::Directory,
+            path: "/test".into(),
+            display_name: "test".into(),
+            target_name: None,
+            on_event: Arc::new(|_| {}),
+        };
+        let state = Arc::new(Mutex::new(PipelineProgressState {
+            transferred: 0,
+            total_bytes: Some(0),
+            completed_items: 0,
+            total_items: 0,
+            failed_items: 0,
+            status: SftpTransferStatus::Running,
+        }));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        for drain in [true, false] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let scan =
+                super::stream_local_upload_tasks(&root, "/test", &tx, &state, &context, &cancel);
+            tokio::pin!(scan);
+            assert!(futures_util::poll!(&mut scan).is_pending());
+            if drain {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(super::UploadPipelineTask::CreateRemoteDir { .. })
+                ));
+                scan.await.unwrap();
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(super::UploadPipelineTask::UploadFile { .. })
+                ));
+            } else {
+                drop(rx);
+                assert!(scan.await.is_err());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

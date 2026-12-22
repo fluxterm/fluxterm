@@ -1,4 +1,4 @@
-//! 回环 SSH 测试：前端暂停确认时，保持 PTY 输入、尺寸变更和主动断开可用。
+//! 回环 SSH 测试：终端流控和 SFTP 传输期间，其他通道仍应独立响应。
 use fluxterm_engine::{Engine, EngineEvent, JumpHostSpec, TerminalSize};
 use russh::{Channel, ChannelId, keys::ssh_key::private::Ed25519Keypair, server};
 use std::{sync::Arc, time::Duration};
@@ -8,6 +8,7 @@ use uuid::Uuid;
 /// 一次性本地服务，只产生确定的测试字节，不启动真实 Shell。
 struct TestServer {
     password: String,
+    waiting_download: Option<ChannelId>,
     controls: mpsc::UnboundedSender<&'static str>,
 }
 
@@ -33,6 +34,25 @@ impl server::Handler for TestServer {
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
         reply.accept().await;
+        Ok(())
+    }
+
+    /// 故意挂起下载的子系统请求，只有目录请求通过另一通道到达才答复两者。
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(name, "sftp");
+        if let Some(download) = self.waiting_download.take() {
+            assert_ne!(id, download);
+            session.channel_failure(id)?;
+            session.channel_failure(download)?;
+        } else {
+            self.waiting_download = Some(id);
+            self.controls.send("download").unwrap();
+        }
         Ok(())
     }
 
@@ -107,7 +127,18 @@ async fn read_window(events: &mut mpsc::UnboundedReceiver<EngineEvent>, start: u
 
 #[test]
 fn ssh_control_while_output_paused() {
-    let engine = Engine::new();
+    run_loopback(false);
+}
+
+/// 若下载仍独占整个 SSH 会话，服务端收不到第二条请求，下载将超时而非收到拒绝。
+#[test]
+fn home_opens_an_independent_channel_during_download() {
+    run_loopback(true);
+}
+
+/// 在隔离的临时端口运行真实客户端和测试服务端。
+fn run_loopback(test_sftp: bool) {
+    let engine = Arc::new(Engine::new());
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -129,7 +160,11 @@ fn ssh_control_while_output_paused() {
                 keys: vec![Ed25519Keypair::from_seed(&seed).into()],
                 ..Default::default()
             };
-            let server = TestServer { password, controls };
+            let server = TestServer {
+                password,
+                controls,
+                waiting_download: None,
+            };
             let connection = server::run_stream(Arc::new(config), socket, server)
                 .await
                 .unwrap();
@@ -150,6 +185,28 @@ fn ssh_control_while_output_paused() {
             .session_id;
         timeout(Duration::from_secs(10), async {
             let offset = read_window(&mut events, 0).await;
+            if test_sftp {
+                let download_engine = Arc::clone(&engine);
+                let download_id = id.clone();
+                let download = tokio::task::spawn_blocking(move || {
+                    let target = std::env::temp_dir().join(Uuid::new_v4().to_string());
+                    download_engine
+                        .sftp_download(&download_id, "/file", target.to_str().unwrap())
+                        .unwrap_err()
+                });
+                assert_eq!(received.recv().await, Some("download"));
+                let home_engine = Arc::clone(&engine);
+                let home_id = id.clone();
+                let home = tokio::task::spawn_blocking(move || {
+                    home_engine.sftp_home(&home_id).unwrap_err()
+                })
+                .await
+                .unwrap();
+                assert_eq!(home.code, "sftp_subsystem_rejected");
+                assert_eq!(download.await.unwrap().code, "sftp_subsystem_rejected");
+                engine.disconnect(&id).unwrap();
+                return;
+            }
             engine.write(&id, vec![3]).unwrap();
             engine.resize(&id, 132, 40).unwrap();
             assert_eq!(received.recv().await, Some("interrupt"));
