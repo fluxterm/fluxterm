@@ -47,6 +47,7 @@ import useLockScreen from "@/hooks/useLockScreen";
 import LockScreen from "@/features/lock-screen/components/LockScreen";
 import useSessionSettings from "@/hooks/useSessionSettings";
 import useSerialProfiles from "@/hooks/useSerialProfiles";
+import { acceptsTerminalInput } from "@/features/serial/core/input";
 import useSerialMonitorState from "@/hooks/useSerialMonitorState";
 import useLayoutState from "@/main/hooks/useLayoutState";
 import useFloatingWidgets from "@/main/hooks/useFloatingWidgets";
@@ -778,7 +779,9 @@ export default function AppShell() {
     [t],
   );
 
+  const serialMonitor = useSerialMonitorState();
   const { sessionState, sessionActions, sessionRefs } = useSessionController({
+    onSerialReconnect: serialMonitor.reconnect,
     profiles,
     t,
     shellId,
@@ -789,7 +792,6 @@ export default function AppShell() {
     autoReconnectOnReboot,
     getTerminalSize: () => terminalSizeRef.current,
   });
-  const serialMonitor = useSerialMonitorState();
   const { openManagedRemoteFile, openManagedLocalFile } = useRemoteEditSessions(
     {
       sessions: sessionState.sessions,
@@ -1896,6 +1898,11 @@ export default function AppShell() {
     ],
   });
 
+  const aiTerminalId =
+    sessionState.activeSession?.kind === "serial"
+      ? null
+      : sessionState.activeSessionId;
+
   const fillCodeToActiveTerminal = useCallback(
     async (code: string) => {
       const sessionId = sessionState.activeSessionId;
@@ -1909,6 +1916,10 @@ export default function AppShell() {
         return;
       }
 
+      if (sessionActions.isSerialSession(sessionId)) {
+        pushToast({ level: "info", message: t("serial.shell.unsupported") });
+        return;
+      }
       terminalActions.focusActiveTerminal();
       const localMeta = sessionState.localSessionMeta[sessionId] ?? null;
       const clearInputSequence =
@@ -1920,6 +1931,7 @@ export default function AppShell() {
       await sessionActions.writeToSession(sessionId, code);
     },
     [
+      pushToast,
       sessionActions,
       sessionState.activeSessionId,
       sessionState.localSessionMeta,
@@ -1934,7 +1946,7 @@ export default function AppShell() {
     isFloatingWidget: isFloatingAiWidget,
     broadcastSnapshot: (channel) => {
       const payload: FloatingAiSnapshot = {
-        activeSessionId: sessionState.activeSessionId,
+        activeSessionId: aiTerminalId,
         messages: aiState.messages,
         draft: aiState.draft,
         pending: aiState.pending,
@@ -1952,7 +1964,7 @@ export default function AppShell() {
       switch (message.type) {
         case "ai:request-snapshot": {
           const payload: FloatingAiSnapshot = {
-            activeSessionId: sessionState.activeSessionId,
+            activeSessionId: aiTerminalId,
             messages: aiState.messages,
             draft: aiState.draft,
             pending: aiState.pending,
@@ -2000,12 +2012,12 @@ export default function AppShell() {
       aiAvailable,
       aiState.draft,
       aiState.errorMessage,
+      aiTerminalId,
       aiState.messages,
       aiState.pending,
       aiState.waitingFirstChunk,
       aiUnavailableMessage,
       fillCodeToActiveTerminal,
-      sessionState.activeSessionId,
     ],
   });
 
@@ -2117,6 +2129,10 @@ export default function AppShell() {
       }, 1500);
       return;
     }
+    if (sessionActions.isSerialSession(sessionId)) {
+      pushToast({ level: "info", message: t("serial.shell.unsupported") });
+      return;
+    }
     // 先聚焦终端，确保后续键盘输入（如回车）进入终端而非停留在按钮焦点上。
     terminalActions.focusActiveTerminal();
     const parsed = decodeQuickCommandEscapes(command);
@@ -2131,6 +2147,10 @@ export default function AppShell() {
       let failedCount = 0;
 
       for (const sessionId of sessionIds) {
+        if (!acceptsTerminalInput(sessionActions.getSessionKind(sessionId))) {
+          failedCount += 1;
+          continue;
+        }
         const localMeta = sessionState.localSessionMeta[sessionId] ?? null;
         const clearInputSequence =
           sessionActions.isLocalSession(sessionId) &&
@@ -2387,6 +2407,17 @@ export default function AppShell() {
               bytes = [];
             };
             records.forEach((record) => {
+              if (record.direction === "reconnect") {
+                flush();
+                direction = null;
+                lines.push(
+                  formatTime(record.timestamp) +
+                    " --- " +
+                    t("serial.debug.reconnected") +
+                    " ---",
+                );
+                return;
+              }
               if (direction !== record.direction) {
                 flush();
                 direction = record.direction;
@@ -2419,6 +2450,19 @@ export default function AppShell() {
               timestamp = 0;
             };
             records.forEach((record) => {
+              if (record.direction === "reconnect") {
+                flush();
+                direction = null;
+                decoders.rx.decode();
+                decoders.tx.decode();
+                lines.push(
+                  new Date(record.timestamp).toISOString() +
+                    " --- " +
+                    t("serial.debug.reconnected") +
+                    " ---",
+                );
+                return;
+              }
               if (direction !== record.direction) {
                 flush();
                 direction = record.direction;
@@ -2758,7 +2802,7 @@ export default function AppShell() {
               floatingAiSnapshot?.aiUnavailableMessage ?? null,
           }
         : {
-            activeSessionId: sessionState.activeSessionId,
+            activeSessionId: aiTerminalId,
             messages: aiState.messages,
             draft: aiState.draft,
             pending: aiState.pending,
@@ -2771,13 +2815,13 @@ export default function AppShell() {
       aiAvailable,
       aiState.draft,
       aiState.errorMessage,
+      aiTerminalId,
       aiState.messages,
       aiState.pending,
       aiState.waitingFirstChunk,
       aiUnavailableMessage,
       floatingAiSnapshot,
       isFloatingAiWidget,
-      sessionState.activeSessionId,
     ],
   );
 
@@ -3256,13 +3300,13 @@ export default function AppShell() {
                 onPaste={terminalActions.pasteToActiveTerminal}
                 onClear={terminalActions.clearActiveTerminal}
                 onSendSerialText={async (sessionId, data) => {
-                  await sessionActions.sendSessionInput(sessionId, {
+                  await sessionActions.sendSerialInput(sessionId, {
                     kind: "text",
                     data,
                   });
                 }}
                 onSendSerialBinary={async (sessionId, data) => {
-                  await sessionActions.sendSessionInput(sessionId, {
+                  await sessionActions.sendSerialInput(sessionId, {
                     kind: "binary",
                     data,
                   });

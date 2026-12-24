@@ -15,10 +15,13 @@ use std::time::Duration;
 
 use encoding_rs::Encoding;
 use fluxterm_logging::log_line;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio_serial::{DataBits, FlowControl, Parity, SerialPortBuilderExt, SerialPortType, StopBits};
+use tokio_serial::{
+    ClearBuffer, DataBits, FlowControl, Parity, SerialPort, SerialPortBuilderExt, SerialPortType,
+    StopBits,
+};
 use uuid::Uuid;
 
 use crate::error::EngineError;
@@ -30,19 +33,21 @@ use crate::util::{now_epoch, now_epoch_millis};
 
 const SERIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-enum SerialCommand {
-    Write {
-        data: Vec<u8>,
-        respond_to: oneshot::Sender<Result<(), EngineError>>,
-    },
-    Disconnect {
-        respond_to: oneshot::Sender<Result<(), EngineError>>,
-    },
+const SERIAL_WRITE_QUEUE_CAPACITY: usize = 64;
+const SERIAL_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const SERIAL_CLOSE_GRACE: Duration = Duration::from_millis(500);
+
+/// 单次发送回执只确认写入结果，设备是否接受指令由上层协议决定。
+struct SerialWrite {
+    data: Vec<u8>,
+    respond_to: oneshot::Sender<Result<(), EngineError>>,
 }
 
-#[derive(Clone)]
+/// 独立的关闭信号可以打断写等待，端口释放后再确认关闭。
 struct SerialSessionHandle {
-    tx: mpsc::UnboundedSender<SerialCommand>,
+    tx: mpsc::Sender<SerialWrite>,
+    stop: oneshot::Sender<()>,
+    closed: oneshot::Receiver<()>,
 }
 
 /// 尚未完成的串口连接任务。
@@ -331,11 +336,7 @@ impl SerialManager {
                 Ok(port) => port,
                 Err(error) => {
                     drop(port_claim.take());
-                    remove_pending_connect_entry(
-                        &pending_connects,
-                        &task_operation_id,
-                        &pending,
-                    );
+                    remove_pending_connect_entry(&pending_connects, &task_operation_id, &pending);
                     let result = if pending.is_cancelled() {
                         Err(serial_connect_cancelled_error())
                     } else {
@@ -352,7 +353,9 @@ impl SerialManager {
                 let _ = ready_tx.send(Err(serial_connect_cancelled_error()));
                 return;
             }
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(SERIAL_WRITE_QUEUE_CAPACITY);
+            let (stop, shutdown) = oneshot::channel();
+            let (released, closed) = oneshot::channel();
             let insert_result = sessions
                 .lock()
                 .map_err(|_| {
@@ -363,7 +366,10 @@ impl SerialManager {
                     )
                 })
                 .map(|mut guard| {
-                    guard.insert(task_session_id.clone(), SerialSessionHandle { tx });
+                    guard.insert(
+                        task_session_id.clone(),
+                        SerialSessionHandle { tx, stop, closed },
+                    );
                 });
             if let Err(error) = insert_result {
                 remove_pending_connect_entry(&pending_connects, &task_operation_id, &pending);
@@ -385,64 +391,28 @@ impl SerialManager {
                 error: None,
             });
 
-            let mut buffer = vec![0_u8; 4096];
-            let mut final_error: Option<EngineError> = None;
-            let mut requested_disconnect = false;
-            loop {
-                tokio::select! {
-                    read_result = port.read(&mut buffer) => {
-                        match read_result {
-                            Ok(0) => continue,
-                            Ok(length) => task_event(EngineEvent::SerialOutput {
-                                session_id: task_session_id.clone(),
-                                data: buffer[..length].to_vec(),
-                                received_at: now_epoch_millis(),
-                            }),
-                            Err(error) => {
-                                final_error = Some(EngineError::with_detail(
-                                    "serial_read_failed",
-                                    "Failed to read from the serial port or the device was disconnected",
-                                    error.to_string(),
-                                ).with_message_key("error.serial.readFailed"));
-                                break;
-                            }
-                        }
+            let result = run_serial_io(
+                &mut port,
+                rx,
+                shutdown,
+                &task_session_id,
+                &task_event,
+                SERIAL_WRITE_STALL_TIMEOUT,
+                |port| port.bytes_to_write().ok(),
+            )
+            .await;
+            // Unix 上 flush 可能同步等待驱动，Windows 上异步写入还可能留在驱动队列中。
+            // 主动关闭只短暂等待已提交的数据，异常或超时则终止剩余输出。
+            if result.is_err()
+                || tokio::time::timeout(SERIAL_CLOSE_GRACE, async {
+                    while port.bytes_to_write().is_ok_and(|remaining| remaining > 0) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    command = rx.recv() => {
-                        match command {
-                            Some(SerialCommand::Write { data, respond_to }) => {
-                                let result = port.write_all(&data).await.map_err(|error| {
-                                    EngineError::with_detail(
-                                        "serial_write_failed",
-                                        "Failed to write to the serial port",
-                                        error.to_string(),
-                                    )
-                                    .with_message_key("error.serial.writeFailed")
-                                });
-                                let failed = result.as_ref().err().cloned();
-                                let _ = respond_to.send(result);
-                                if let Some(error) = failed {
-                                    final_error = Some(error);
-                                    break;
-                                }
-                            }
-                            Some(SerialCommand::Disconnect { respond_to }) => {
-                                requested_disconnect = true;
-                                let result = port.flush().await.map_err(|error| {
-                                    EngineError::with_detail(
-                                        "serial_flush_failed",
-                                        "Failed to flush the serial port buffer",
-                                        error.to_string(),
-                                    )
-                                    .with_message_key("error.serial.flushFailed")
-                                });
-                                let _ = respond_to.send(result);
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
+                })
+                .await
+                .is_err()
+            {
+                let _ = port.clear(ClearBuffer::Output);
             }
             if let Ok(mut guard) = sessions.lock() {
                 guard.remove(&task_session_id);
@@ -451,7 +421,8 @@ impl SerialManager {
             // 状态后可以立即重新连接同一端口。
             drop(port);
             drop(port_claim.take());
-            if let Some(error) = final_error {
+            let _ = released.send(());
+            if let Err(error) = result {
                 log_line!(Warn, "serial", "Serial session failed{}", error.log_cause());
                 task_event(EngineEvent::SessionStatus {
                     session_id: task_session_id,
@@ -464,11 +435,6 @@ impl SerialManager {
                     state: SessionState::Disconnected,
                     error: None,
                 });
-                if !requested_disconnect {
-                    task_event(EngineEvent::TerminalExit {
-                        session_id: task_session_id,
-                    });
-                }
             }
         });
         tokio::select! {
@@ -517,37 +483,38 @@ impl SerialManager {
     /// 将原始字节写入串口。
     pub async fn write_binary(&self, session_id: &str, data: Vec<u8>) -> Result<(), EngineError> {
         let (respond_to, response) = oneshot::channel();
-        self.sender(session_id)?
-            .send(SerialCommand::Write { data, respond_to })
-            .map_err(|_| serial_session_closed_error())?;
-        response.await.map_err(|_| serial_session_closed_error())?
-    }
-
-    /// 主动关闭串口会话。
-    pub async fn disconnect(&self, session_id: &str) -> Result<(), EngineError> {
-        let (respond_to, response) = oneshot::channel();
-        self.sender(session_id)?
-            .send(SerialCommand::Disconnect { respond_to })
-            .map_err(|_| serial_session_closed_error())?;
-        response.await.map_err(|_| serial_session_closed_error())?
-    }
-
-    fn sender(
-        &self,
-        session_id: &str,
-    ) -> Result<mpsc::UnboundedSender<SerialCommand>, EngineError> {
-        self.sessions
+        let tx = self
+            .sessions
             .lock()
             .map_err(|_| serial_state_unavailable_error())?
             .get(session_id)
             .map(|handle| handle.tx.clone())
-            .ok_or_else(|| {
-                EngineError::localized(
-                    "serial_session_not_found",
-                    "Serial session not found",
-                    "error.serial.sessionNotFound",
-                )
-            })
+            .ok_or_else(serial_session_missing_error)?;
+        tx.try_send(SerialWrite { data, respond_to })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => EngineError::localized(
+                    "serial_queue_full",
+                    "Serial write queue is full",
+                    "error.serial.queueFull",
+                ),
+                mpsc::error::TrySendError::Closed(_) => serial_session_closed_error(),
+            })?;
+        response.await.map_err(|_| serial_session_closed_error())?
+    }
+
+    /// 先撤下会话，阻止后续写入；关闭回执保证同名端口已释放。
+    pub async fn disconnect(&self, session_id: &str) -> Result<(), EngineError> {
+        let handle = self
+            .sessions
+            .lock()
+            .map_err(|_| serial_state_unavailable_error())?
+            .remove(session_id)
+            .ok_or_else(serial_session_missing_error)?;
+        let _ = handle.stop.send(());
+        handle
+            .closed
+            .await
+            .map_err(|_| serial_session_closed_error())
     }
 
     /// 原子预留端口；若旧所有者已取消，则等待其释放后接续连接。
@@ -688,6 +655,16 @@ pub fn validate_profile(profile: &SerialProfile) -> Result<(), EngineError> {
         )
         .with_message_key("error.serial.baudRateInvalid"));
     }
+    if cfg!(windows)
+        && profile.data_bits == SerialDataBits::Five
+        && profile.stop_bits == SerialStopBits::Two
+    {
+        return Err(EngineError::localized(
+            "serial_invalid_stop_bits",
+            "Two stop bits cannot be used with five data bits on Windows",
+            "error.serial.invalidStopBits",
+        ));
+    }
     Ok(())
 }
 
@@ -740,6 +717,153 @@ fn serial_state_unavailable_error() -> EngineError {
     )
 }
 
+/// 查找已结束或不存在的串口会话时返回可翻译的错误。
+fn serial_session_missing_error() -> EngineError {
+    EngineError::localized(
+        "serial_session_not_found",
+        "Serial session not found",
+        "error.serial.sessionNotFound",
+    )
+}
+
+/// 持续收取设备输出，零字节表示流结束，避免设备拔出后陷入空转。
+async fn receive_serial_output(
+    reader: &mut (impl AsyncRead + Unpin),
+    session_id: &str,
+    on_event: &EventCallback,
+) -> Result<(), EngineError> {
+    let mut buffer = [0; 4096];
+    loop {
+        let length = reader
+            .read(&mut buffer)
+            .await
+            .and_then(|length| {
+                if length == 0 {
+                    Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+                } else {
+                    Ok(length)
+                }
+            })
+            .map_err(|error| {
+                EngineError::with_detail(
+                    "serial_read_failed",
+                    "Failed to read from the serial port",
+                    error.to_string(),
+                )
+                .with_message_key("error.serial.readFailed")
+            })?;
+        on_event(EngineEvent::SerialOutput {
+            session_id: session_id.to_owned(),
+            data: buffer[..length].to_vec(),
+            received_at: now_epoch_millis(),
+        });
+        // 连续可读时也要让外层轮询关闭信号和发送请求。
+        tokio::task::yield_now().await;
+    }
+}
+
+/// 写入与等待驱动发送期间仍持续接收，关闭信号可以打断任意阶段。
+async fn run_serial_io<T: AsyncRead + AsyncWrite + Unpin>(
+    port: &mut T,
+    mut queue: mpsc::Receiver<SerialWrite>,
+    shutdown: oneshot::Receiver<()>,
+    session_id: &str,
+    on_event: &EventCallback,
+    stall_timeout: Duration,
+    pending_bytes: impl Fn(&T) -> Option<u32>,
+) -> Result<(), EngineError> {
+    let io = async {
+        loop {
+            let request = tokio::select! {
+                biased;
+                request = queue.recv() => match request {
+                    Some(request) => request,
+                    None => return Ok(()),
+                },
+                result = receive_serial_output(port, session_id, on_event) => return result,
+            };
+            let mut result = {
+                let (mut reader, mut writer) = tokio::io::split(&mut *port);
+                tokio::select! {
+                    biased;
+                    result = write_serial_data(&mut writer, &request.data, stall_timeout) => result,
+                    result = receive_serial_output(&mut reader, session_id, on_event) => return result,
+                }
+            };
+            // Windows 的异步写入可能只把数据提交给驱动。能查询队列时，等本次数据排空再回执。
+            let mut previous = u32::MAX;
+            let mut deadline = tokio::time::Instant::now() + stall_timeout;
+            while result.is_ok() {
+                let Some(remaining) = pending_bytes(port) else {
+                    break;
+                };
+                if remaining == 0 {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if remaining < previous {
+                    deadline = now + stall_timeout;
+                } else if now >= deadline {
+                    result = Err(serial_write_timeout_error());
+                    break;
+                }
+                previous = remaining;
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline.min(now + Duration::from_millis(10))) => {},
+                    result = receive_serial_output(port, session_id, on_event) => return result,
+                }
+            }
+            let _ = request.respond_to.send(result.clone());
+            result?;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown => Ok(()),
+        result = io => result,
+    }
+}
+
+/// 写入超时后不可自动重试，设备可能已收到部分字节。
+fn serial_write_timeout_error() -> EngineError {
+    EngineError::localized(
+        "serial_write_timeout",
+        "Serial write timed out",
+        "error.serial.writeTimeout",
+    )
+}
+
+/// 只限制连续无进展的时间，低波特率大包每次成功写入后重新计时。
+async fn write_serial_data(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut data: &[u8],
+    stall_timeout: Duration,
+) -> Result<(), EngineError> {
+    while !data.is_empty() {
+        let written = tokio::time::timeout(stall_timeout, writer.write(data))
+            .await
+            .map_err(|_| serial_write_timeout_error())?
+            .and_then(|written| {
+                if written == 0 {
+                    Err(std::io::Error::from(std::io::ErrorKind::WriteZero))
+                } else {
+                    Ok(written)
+                }
+            })
+            .map_err(|error| {
+                EngineError::with_detail(
+                    "serial_write_failed",
+                    "Failed to write to the serial port",
+                    error.to_string(),
+                )
+                .with_message_key("error.serial.writeFailed")
+            })?;
+        data = &data[written..];
+    }
+    Ok(())
+}
+
 fn serial_session_closed_error() -> EngineError {
     EngineError::localized(
         "serial_session_closed",
@@ -786,6 +910,242 @@ mod tests {
     use crate::types::{SerialLineEnding, SerialProfile};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    /// 写满一字节缓冲区后，设备仍可向主机发送数据，且断开不排在写请求之后。
+    #[tokio::test]
+    async fn stalled_write_allows_receive_and_disconnect() {
+        let (mut port, mut device) = tokio::io::duplex(1);
+        let (tx, rx) = mpsc::channel(2);
+        let (stop, shutdown) = oneshot::channel();
+        let (received, mut output) = mpsc::unbounded_channel();
+        let sink: EventCallback = Arc::new(move |event| {
+            if let EngineEvent::SerialOutput { data, .. } = event {
+                received.send(data).unwrap();
+            }
+        });
+        let worker = tokio::spawn(async move {
+            run_serial_io(
+                &mut port,
+                rx,
+                shutdown,
+                "test",
+                &sink,
+                Duration::from_secs(60),
+                |_| None,
+            )
+            .await
+        });
+        let (respond_to, mut reply) = oneshot::channel();
+        tx.send(SerialWrite {
+            data: vec![1, 2, 3],
+            respond_to,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(device.read_u8().await.unwrap(), 1);
+            device.write_all(&[0xff]).await.unwrap();
+            assert_eq!(output.recv().await.unwrap(), [0xff]);
+            assert!(matches!(
+                reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            stop.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+            assert!(reply.await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    /// 超时前可能已经写出前缀，结束会话并拒绝后续写入，不能自动重发。
+    #[tokio::test]
+    async fn stalled_write_fails_pending_commands() {
+        let (mut port, mut device) = tokio::io::duplex(1);
+        let (tx, rx) = mpsc::channel(2);
+        let (_stop, shutdown) = oneshot::channel();
+        let (first, result) = oneshot::channel();
+        let (second, queued) = oneshot::channel();
+        tx.send(SerialWrite {
+            data: vec![1, 2],
+            respond_to: first,
+        })
+        .await
+        .unwrap();
+        tx.send(SerialWrite {
+            data: vec![3],
+            respond_to: second,
+        })
+        .await
+        .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_serial_io(
+                &mut port,
+                rx,
+                shutdown,
+                "test",
+                &event_sink(),
+                Duration::from_millis(5),
+                |_| None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code, "serial_write_timeout");
+        assert_eq!(result.await.unwrap().unwrap_err().code, error.code);
+        assert!(queued.await.is_err());
+        drop(port);
+        let mut bytes = Vec::new();
+        device.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, [1]);
+    }
+
+    /// 模拟驱动已接收整包，但硬件流控阻止队列继续消耗。
+    #[tokio::test]
+    async fn serial_driver_stall_times_out_after_write_returns() {
+        let (mut port, _device) = tokio::io::duplex(8);
+        let (tx, rx) = mpsc::channel(1);
+        let (_stop, shutdown) = oneshot::channel();
+        let (respond_to, reply) = oneshot::channel();
+        tx.try_send(SerialWrite {
+            data: vec![1, 2],
+            respond_to,
+        })
+        .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_serial_io(
+                &mut port,
+                rx,
+                shutdown,
+                "test",
+                &event_sink(),
+                Duration::from_millis(5),
+                |_| Some(2),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code, "serial_write_timeout");
+        assert_eq!(reply.await.unwrap().unwrap_err().code, error.code);
+    }
+
+    /// 慢速设备只要队列持续缩短，即使总时间超过无进展阈值也能成功。
+    #[tokio::test]
+    async fn serial_driver_progress_resets_timeout() {
+        let (mut port, _device) = tokio::io::duplex(8);
+        let (tx, rx) = mpsc::channel(1);
+        let (_stop, shutdown) = oneshot::channel();
+        let (respond_to, reply) = oneshot::channel();
+        tx.try_send(SerialWrite {
+            data: vec![1, 2, 3],
+            respond_to,
+        })
+        .unwrap();
+        drop(tx);
+        let remaining = std::cell::Cell::new(3_u32);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_serial_io(
+                &mut port,
+                rx,
+                shutdown,
+                "test",
+                &event_sink(),
+                Duration::from_millis(5),
+                |_| {
+                    let count = remaining.get();
+                    remaining.set(count.saturating_sub(1));
+                    Some(count)
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        reply.await.unwrap().unwrap();
+        assert_eq!(remaining.get(), 0);
+    }
+
+    /// 队列满时立即失败，主动关闭不占队列空间，且必须等到端口释放才返回。
+    #[test]
+    fn serial_queue_full_does_not_block_shutdown() {
+        let manager = SerialManager::new();
+        manager.runtime.block_on(async {
+            let (tx, _rx) = mpsc::channel(1);
+            let (stop, shutdown) = oneshot::channel();
+            let (released, closed) = oneshot::channel();
+            let (respond_to, _reply) = oneshot::channel();
+            tx.try_send(SerialWrite {
+                data: vec![1],
+                respond_to,
+            })
+            .unwrap();
+            manager
+                .sessions
+                .lock()
+                .unwrap()
+                .insert("test".into(), SerialSessionHandle { tx, stop, closed });
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let error = manager.write_binary("test", vec![2]).await.unwrap_err();
+                assert_eq!(error.code, "serial_queue_full");
+                let close = manager.disconnect("test");
+                tokio::pin!(close);
+                tokio::select! {
+                    result = &mut close => panic!("closed before port release: {result:?}"),
+                    _ = shutdown => {}
+                }
+                assert!(manager.write_binary("test", vec![3]).await.is_err());
+                released.send(()).unwrap();
+                close.await.unwrap();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    /// 普通写入按顺序返回，设备关闭后不应在零字节读取上空转。
+    #[tokio::test]
+    async fn serial_writes_in_order_and_reports_eof() {
+        let (mut port, mut device) = tokio::io::duplex(2);
+        let (tx, rx) = mpsc::channel(2);
+        let (_stop, shutdown) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            run_serial_io(
+                &mut port,
+                rx,
+                shutdown,
+                "test",
+                &event_sink(),
+                Duration::from_secs(2),
+                |_| None,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (respond_to, reply) = oneshot::channel();
+            tx.send(SerialWrite {
+                data: vec![0, 0x80, 0xff, 13],
+                respond_to,
+            })
+            .await
+            .unwrap();
+            let mut bytes = [0; 4];
+            device.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [0, 0x80, 0xff, 13]);
+            reply.await.unwrap().unwrap();
+            drop(device);
+            assert_eq!(
+                worker.await.unwrap().unwrap_err().code,
+                "serial_read_failed"
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     fn event_sink() -> EventCallback {
         Arc::new(|_| {})
@@ -875,7 +1235,15 @@ mod tests {
                         candidate.stop_bits = stop_bits;
                         candidate.parity = parity;
                         candidate.flow_control = flow_control;
-                        assert!(validate_profile(&candidate).is_ok());
+                        let result = validate_profile(&candidate);
+                        if cfg!(windows)
+                            && data_bits == SerialDataBits::Five
+                            && stop_bits == SerialStopBits::Two
+                        {
+                            assert_eq!(result.unwrap_err().code, "serial_invalid_stop_bits");
+                        } else {
+                            result.unwrap();
+                        }
                     }
                 }
             }

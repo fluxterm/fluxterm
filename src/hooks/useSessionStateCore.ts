@@ -2,6 +2,8 @@
  * 会话状态核心 Hook。
  * 职责：维护会话状态机、连接生命周期、日志与事件处理。
  */
+import { acceptsTerminalInput } from "@/features/serial/core/input";
+import { SERIAL_WRITE_QUEUE_CAPACITY } from "@/constants/serial";
 import { createSerialConnectId } from "@/features/serial/core/commands";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -87,6 +89,7 @@ function consumeTerminalEofRequested(
 }
 
 type UseSessionStateProps = {
+  onSerialReconnect: (oldId: string, newId: string) => void;
   profiles: HostProfile[];
   t: Translate;
   shellId: string | null;
@@ -133,6 +136,7 @@ type UseSessionStateResult = {
   isSerialSession: (sessionId: string | null) => boolean;
   getSessionKind: (sessionId: string | null) => SessionKind | null;
   setLastCommand: (sessionId: string, command: string) => void;
+  sendSerialInput: (sessionId: string, input: SessionInput) => Promise<unknown>;
   sendSessionInput: (
     sessionId: string,
     input: SessionInput,
@@ -207,6 +211,7 @@ function isAppEvent(value: unknown): value is AppEvent {
 
 /** 会话与连接状态管理。 */
 export default function useSessionState({
+  onSerialReconnect,
   profiles,
   t,
   shellId,
@@ -262,6 +267,8 @@ export default function useSessionState({
     {},
   );
   const terminalEofRequestAtRef = useRef<Record<string, number>>({});
+  const serialReconnectRef = useRef(new Map<string, string>());
+  const serialWriteCountsRef = useRef(new Map<string, number>());
   const sessionInputQueueRef = useRef<Record<string, Promise<void>>>({});
   const errorDialogShownRef = useRef<Record<string, boolean>>({});
   const suppressedSshFeedbackTimersRef = useRef<Record<string, number>>({});
@@ -519,18 +526,32 @@ export default function useSessionState({
     [getTerminalSize, shellId],
   );
 
-  /** 统一发送会话输入；文本与二进制在此分流到对应命令。 */
-  async function sendSessionInput(sessionId: string, input: SessionInput) {
-    if (input.kind === "text") {
+  /** 在入队前区分调用来源，禁止终端命令进入串口，也禁止串口数据发给 Shell。 */
+  async function enqueueSessionInput(
+    sessionId: string,
+    input: SessionInput,
+    source: "terminal" | "serial",
+  ) {
+    const kind = getSessionKind(sessionId);
+    if (source === "serial") {
+      if (
+        kind !== "serial" ||
+        sessionStatesRef.current[sessionId] !== "connected"
+      ) {
+        throw new Error(t("error.serial.sessionClosed"));
+      }
+      const pending = serialWriteCountsRef.current.get(sessionId) ?? 0;
+      if (pending >= SERIAL_WRITE_QUEUE_CAPACITY)
+        throw new Error(t("error.serial.queueFull"));
+      serialWriteCountsRef.current.set(sessionId, pending + 1);
+    } else if (!kind || !acceptsTerminalInput(kind)) {
+      throw new Error(t("serial.shell.unsupported"));
+    } else if (input.kind === "text") {
       if (input.data.includes("\u0004")) {
         markTerminalEofRequested(terminalEofRequestAtRef.current, sessionId);
       } else {
         clearTerminalEofRequested(terminalEofRequestAtRef.current, sessionId);
       }
-    }
-    const kind = getSessionKind(sessionId);
-    if (!kind) {
-      throw new Error(`Unknown session: ${sessionId}`);
     }
     const commandByKind: Record<SessionKind, { text: string; binary: string }> =
       {
@@ -562,6 +583,12 @@ export default function useSessionState({
     const previousInput = sessionInputQueueRef.current[sessionId];
     const queuedInput = (previousInput ?? Promise.resolve()).then(async () => {
       try {
+        if (
+          kind === "serial" &&
+          sessionStatesRef.current[sessionId] !== "connected"
+        ) {
+          throw new Error(t("error.serial.sessionClosed"));
+        }
         const result = await invokeTauriCommand<unknown>(command, payload);
         if (kind === "serial") {
           const bytes =
@@ -596,10 +623,26 @@ export default function useSessionState({
     try {
       return await queuedInput;
     } finally {
+      if (kind === "serial") {
+        const counts = serialWriteCountsRef.current;
+        const remaining = (counts.get(sessionId) ?? 1) - 1;
+        if (remaining > 0) counts.set(sessionId, remaining);
+        else counts.delete(sessionId);
+      }
       if (sessionInputQueueRef.current[sessionId] === queueTail) {
         delete sessionInputQueueRef.current[sessionId];
       }
     }
+  }
+
+  /** 普通终端、广播、历史记录和快捷命令共用的输入入口。 */
+  function sendSessionInput(sessionId: string, input: SessionInput) {
+    return enqueueSessionInput(sessionId, input, "terminal");
+  }
+
+  /** 仅由串口调试面板发送用户明确输入的数据。 */
+  function sendSerialInput(sessionId: string, input: SessionInput) {
+    return enqueueSessionInput(sessionId, input, "serial");
   }
 
   async function writeToSession(sessionId: string, data: string) {
@@ -1034,6 +1077,11 @@ export default function useSessionState({
     const state = sessionStatesRef.current[sessionId];
     const kind = getSessionKind(sessionId);
     if (!kind) return;
+    const operationId = serialReconnectRef.current.get(sessionId);
+    if (operationId) {
+      serialReconnectRef.current.delete(sessionId);
+      void cancelSerialConnect(operationId).catch(() => {});
+    }
     await disconnectSessionCommand({
       sessionId,
       state,
@@ -1081,7 +1129,14 @@ export default function useSessionState({
     }
     if (isSerialSession(sessionId)) {
       const profile = serialSessionProfilesRef.current[sessionId];
-      if (!profile) return;
+      if (
+        !profile ||
+        sessionStatesRef.current[sessionId] !== "disconnected" ||
+        serialReconnectRef.current.has(sessionId)
+      )
+        return;
+      const operationId = createSerialConnectId();
+      serialReconnectRef.current.set(sessionId, operationId);
       setSessionStates((current) => ({
         ...current,
         [sessionId]: "reconnecting",
@@ -1090,11 +1145,29 @@ export default function useSessionState({
         const nextSession = await invokeTauriCommand<Session>(
           "serial_connect",
           {
-            operationId: createSerialConnectId(),
+            operationId,
             profile,
           },
         );
-        replaceSessionConnection(sessionId, nextSession, "connected");
+        // 关闭标签与打开端口可能同时完成，迟到的连接必须主动释放。
+        if (serialReconnectRef.current.get(sessionId) !== operationId) {
+          await invokeTauriCommand("serial_disconnect", {
+            sessionId: nextSession.sessionId,
+          });
+          return;
+        }
+        const previous = sessionsRef.current.find(
+          (session) => session.sessionId === sessionId,
+        );
+        replaceSessionConnection(
+          sessionId,
+          {
+            ...nextSession,
+            serialTabId: previous?.serialTabId ?? sessionId,
+          },
+          "connected",
+        );
+        onSerialReconnect(sessionId, nextSession.sessionId);
         setSerialSessionProfiles((current) => {
           const next = { ...current };
           delete next[sessionId];
@@ -1106,6 +1179,7 @@ export default function useSessionState({
           ...profile,
         };
       } catch (error) {
+        if (serialReconnectRef.current.get(sessionId) !== operationId) return;
         setSessionStates((current) => ({
           ...current,
           [sessionId]: "disconnected",
@@ -1115,6 +1189,10 @@ export default function useSessionState({
           message: translateAppError(error, t),
           confirmLabel: t("actions.close"),
         });
+      } finally {
+        if (serialReconnectRef.current.get(sessionId) === operationId) {
+          serialReconnectRef.current.delete(sessionId);
+        }
       }
       return;
     }
@@ -1415,6 +1493,7 @@ export default function useSessionState({
     getSessionKind,
     setLastCommand,
     sendSessionInput,
+    sendSerialInput,
     writeToSession,
     resizeSession,
     connectProfile,

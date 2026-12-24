@@ -109,7 +109,8 @@
   white-space: pre;
 }
 
-.serial-monitor-text,
+/* 文本模式的滚动容器也使用 serial-monitor-text，只裁剪行内内容。 */
+.serial-monitor-row .serial-monitor-text,
 .serial-monitor-ascii {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -117,7 +118,7 @@
 
 .serial-monitor-hex-data,
 .serial-monitor-ascii,
-.serial-monitor-text {
+.serial-monitor-row .serial-monitor-text {
   display: block;
   font-family: inherit;
 }

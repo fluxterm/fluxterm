@@ -1961,12 +1961,7 @@ export default function useTerminalRuntime({
             .catch(() => {});
           return;
         }
-        if (handlersRef.current.isSerialSession(sessionId)) {
-          handlersRef.current
-            .sendSessionInput(sessionId, { kind: "text", data: effectiveData })
-            .catch(() => {});
-          return;
-        }
+        if (handlersRef.current.isSerialSession(sessionId)) return;
         resumeCommandCaptureAtVisiblePrompt(sessionId);
         const cursorDirection = resolveTerminalCursorDirection(effectiveData);
         if (isTerminalAutocompleteEditingInput(effectiveData)) {

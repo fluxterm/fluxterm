@@ -22,11 +22,12 @@
     "app-error:test": "node --experimental-strip-types --test src/shared/errors/*.test.ts",
     "connection-validation:test": "node --experimental-strip-types --test src/features/session/core/connectionValidation.test.ts",
     "command-input-tracker:test": "node --experimental-strip-types --test src/features/command-history/core/inputTracker.test.ts",
+    "serial:test": "node --experimental-strip-types --test src/features/serial/core/*.test.ts",
     "terminal-lifecycle:test": "node --experimental-strip-types --test src/features/terminal/core/*.test.ts",
     "sftp-transfer-state:test": "node --experimental-strip-types --test src/features/sftp/core/*.test.ts",
     "runtime-message:check": "node scripts/check-runtime-messages.mjs",
     "backup-persistence:test": "node --experimental-strip-types --test src/shared/config/persistenceQueue.test.ts src/features/backup/core/webdavSettings.test.ts src/shared/notices/toastQueue.test.ts",
-    "check": "pnpm type-check && pnpm lint && pnpm logging:check && pnpm logging:test && pnpm updater:test && pnpm app-error:test && pnpm connection-validation:test && pnpm command-input-tracker:test && pnpm terminal-lifecycle:test && pnpm sftp-transfer-state:test && pnpm runtime-message:check && pnpm backup-persistence:test",
+    "check": "pnpm type-check && pnpm lint && pnpm logging:check && pnpm logging:test && pnpm updater:test && pnpm app-error:test && pnpm connection-validation:test && pnpm command-input-tracker:test && pnpm serial:test && pnpm terminal-lifecycle:test && pnpm sftp-transfer-state:test && pnpm runtime-message:check && pnpm backup-persistence:test",
     "check:all": "pnpm check && cargo clippy --all-targets --all-features -- -D warnings",
     "code:stats": "node --experimental-strip-types scripts/count-code-lines.ts"
   },

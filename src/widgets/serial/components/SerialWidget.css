@@ -28,6 +28,15 @@
 .serial-widget-list .ui-button {
   width: 100%;
   justify-content: space-between;
+  padding: 5px 12px;
+}
+.serial-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.serial-widget-list .serial-group-title {
+  padding: 8px 10px;
 }
 .serial-group-title em {
   color: var(--text-muted);
@@ -35,13 +44,16 @@
   font-style: normal;
 }
 .serial-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   padding-left: 14px;
 }
 .serial-row-label {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
 }
 .serial-row-label > span {
   overflow: hidden;
@@ -51,6 +63,10 @@
 .serial-row-icon {
   flex: none;
   color: var(--text-secondary);
+  font-size: 14px;
+}
+.serial-root-profile {
+  margin-top: 5px;
 }
 .serial-root-profile,
 .serial-profile-nested {

@@ -78,6 +78,8 @@ export type SessionKind = "ssh" | "localShell" | "serial";
 /** 统一终端会话元数据。 */
 export type Session = {
   sessionId: string;
+  /** 串口重连时沿用首次会话的标签标识，独立于后端的连接 ID。 */
+  serialTabId?: string;
   profileId: string | null;
   kind: SessionKind;
   state: "connecting" | "connected" | "disconnected" | "error";
@@ -128,7 +130,7 @@ export type SerialPortInfo = {
 export type SerialMonitorRecord = {
   id: string;
   sessionId: string;
-  direction: "rx" | "tx";
+  direction: "rx" | "tx" | "reconnect";
   data: number[];
   timestamp: number;
 };

@@ -54,6 +54,7 @@ export default function useSessionController(
       getSessionKind: raw.getSessionKind,
       setLastCommand: raw.setLastCommand,
       sendSessionInput: raw.sendSessionInput,
+      sendSerialInput: raw.sendSerialInput,
       writeToSession: raw.writeToSession,
       resizeSession: raw.resizeSession,
       connectProfile: raw.connectProfile,

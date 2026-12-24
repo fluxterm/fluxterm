@@ -757,7 +757,8 @@ export const enUsTranslations = {
   "serial.profile.portUnavailable": "Unavailable",
   "serial.profile.customBaud": "Custom",
   "serial.profile.required": "Name and port are required.",
-  "serial.profile.invalidBaud": "Baud rate must be a positive integer.",
+  "serial.profile.invalidBaud":
+    "Baud rate must be an integer between 1 and 4294967295.",
   "serial.parity.none": "None",
   "serial.parity.odd": "Odd",
   "serial.parity.even": "Even",
@@ -785,6 +786,12 @@ export const enUsTranslations = {
   "error.serial.stateUnavailable": "Serial session state is unavailable",
   "error.serial.readFailed":
     "Failed to read from the serial port or the device was disconnected",
+  "error.serial.queueFull":
+    "The serial send queue is full. This input was not sent.",
+  "error.serial.writeTimeout":
+    "Serial write timed out and the port was disconnected. Check the device for partially sent data.",
+  "error.serial.invalidStopBits":
+    "On Windows, select one stop bit when using five data bits.",
   "error.serial.writeFailed": "Failed to write to the serial port",
   "error.serial.flushFailed": "Failed to flush the serial port buffer",
   "error.serial.connectTaskFailed":
@@ -821,6 +828,12 @@ export const enUsTranslations = {
   "serial.debug.rx": "Receive",
   "serial.debug.tx": "Send",
   "serial.debug.empty": "Waiting for serial data. Start typing to send.",
+  "serial.shell.unsupported":
+    "Serial ports do not support shell commands. Type directly in the serial panel.",
+  "serial.debug.disconnected":
+    "Serial port disconnected. Press Enter to reconnect.",
+  "serial.debug.reconnecting": "Reconnecting to the serial port…",
+  "serial.debug.reconnected": "Serial port reconnected",
   "serial.debug.invalidHex": "HEX input must contain complete two-digit bytes.",
   "serial.debug.save": "Save monitor log",
   "status.ai": "AI",

@@ -74,7 +74,20 @@ export default function SerialProfileModal({
       setSection("session");
       return;
     }
-    if (!Number.isInteger(draft.baudRate) || draft.baudRate <= 0) {
+    if (
+      /^Win/i.test(navigator.platform) &&
+      draft.dataBits === "five" &&
+      draft.stopBits === "two"
+    ) {
+      setError(t("error.serial.invalidStopBits"));
+      setSection("protocol");
+      return;
+    }
+    if (
+      !Number.isInteger(draft.baudRate) ||
+      draft.baudRate <= 0 ||
+      draft.baudRate > 0xffffffff
+    ) {
       setError(t("serial.profile.invalidBaud"));
       setSection("protocol");
       return;

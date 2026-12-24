@@ -259,6 +259,11 @@ export default function TerminalWidget({
     const reconnectInfo =
       reconnectInfoBySession[sessionId] ??
       (isActiveSession ? activeReconnectInfo : null);
+    if (findSession(sessionId)?.kind === "serial") {
+      if (state === "disconnected") return t("serial.debug.disconnected");
+      if (state === "reconnecting") return t("serial.debug.reconnecting");
+      return null;
+    }
     if (!reason) return null;
     if (
       reconnectInfo ||
@@ -344,7 +349,8 @@ export default function TerminalWidget({
       getSessionMenuCapabilities: (sessionId) => {
         const serial = findSession(sessionId)?.kind === "serial";
         return {
-          reconnect: !serial,
+          reconnect:
+            !serial || resolveSessionState(sessionId) === "disconnected",
           save: !serial,
           split: !serial,
         };
@@ -377,18 +383,24 @@ export default function TerminalWidget({
             getSessionReason={resolveSessionReason}
             bellPendingBySession={bellPendingBySession}
             getSessionBanner={getSessionBanner}
+            getSessionContentKey={(sessionId) =>
+              findSession(sessionId)?.serialTabId ?? sessionId
+            }
             getSessionShellClass={(sessionId) =>
               findSession(sessionId)?.kind === "serial"
                 ? "serial-session-shell"
                 : ""
             }
-            renderSessionOverlay={(sessionId) => {
+            renderSessionOverlay={(sessionId, visible) => {
               const profile = serialSessionProfiles[sessionId];
               if (!profile) return null;
               return (
                 <SerialDebugPanel
                   sessionId={sessionId}
+                  state={resolveSessionState(sessionId)}
+                  onReconnect={() => onReconnectSession(sessionId)}
                   active={activeSessionId === sessionId}
+                  visible={visible}
                   profile={profile}
                   records={serialRecordsBySession[sessionId] ?? []}
                   terminalFontFamilyMode={terminalFontFamilyMode}

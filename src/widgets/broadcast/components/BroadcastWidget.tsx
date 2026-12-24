@@ -9,6 +9,7 @@ import type {
 } from "@/types";
 import type { Translate } from "@/i18n";
 import { DEFAULT_SESSION_GROUP_ID } from "@/constants/sessionGroups";
+import { acceptsTerminalInput } from "@/features/serial/core/input";
 import "./BroadcastWidget.css";
 
 type BroadcastSendResult = {
@@ -94,7 +95,7 @@ export default function BroadcastWidget({
     return targetSessionIds
       .map((sessionId) => {
         const session = sessionById.get(sessionId);
-        if (!session) return null;
+        if (!session || !acceptsTerminalInput(session.kind)) return null;
         const state = sessionStates[sessionId] ?? "connecting";
         return {
           sessionId,

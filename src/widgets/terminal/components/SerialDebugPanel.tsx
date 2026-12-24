@@ -13,7 +13,18 @@ import ContextMenu, {
   type ContextMenuItem,
 } from "@/components/ui/menu/ContextMenu";
 import type { Translate } from "@/i18n";
-import type { SerialMonitorRecord, SerialProfile } from "@/types";
+import { useNotices } from "@/hooks/useNotices";
+import { translateAppError } from "@/shared/errors/appError";
+import {
+  normalizeSerialText,
+  parseSerialHex,
+  serialEnterData,
+} from "@/features/serial/core/input";
+import type {
+  SerialMonitorRecord,
+  SerialProfile,
+  SessionStateUi,
+} from "@/types";
 import {
   resolveTerminalFontFamily,
   type TerminalFontFamilyMode,
@@ -44,7 +55,11 @@ const AUTO_SCROLL_THRESHOLD = 24;
 
 type SerialDebugPanelProps = {
   sessionId: string;
+  /** 当前分屏中展示的标签，即使键盘焦点在另一个分屏也需要排版。 */
+  visible: boolean;
   active: boolean;
+  state: SessionStateUi;
+  onReconnect: () => Promise<void>;
   profile: SerialProfile;
   records: SerialMonitorRecord[];
   terminalFontFamilyMode: TerminalFontFamilyMode;
@@ -56,12 +71,7 @@ type SerialDebugPanelProps = {
   t: Translate;
 };
 
-function resolveEnterData(ending: SerialProfile["lineEnding"]) {
-  if (ending === "lf") return "\n";
-  if (ending === "crlf") return "\r\n";
-  return "\r";
-}
-
+/** 将可打印字节映射到 HEX 视图的 ASCII 列。 */
 function formatAscii(data: number[]) {
   return data
     .map((byte) =>
@@ -83,7 +93,7 @@ function resolveControlSequence(
   lineEnding: SerialProfile["lineEnding"],
 ) {
   const keySequences: Record<string, string> = {
-    Enter: resolveEnterData(lineEnding),
+    Enter: serialEnterData(lineEnding),
     Tab: "\t",
     Backspace: "\u007f",
     Escape: "\u001b",
@@ -97,7 +107,7 @@ function resolveControlSequence(
     PageUp: "\u001b[5~",
     PageDown: "\u001b[6~",
   };
-  if (keySequences[event.key]) return keySequences[event.key];
+  if (Object.hasOwn(keySequences, event.key)) return keySequences[event.key];
   if (
     event.ctrlKey &&
     !event.altKey &&
@@ -119,7 +129,10 @@ function resolveControlSequence(
 /** 监视器以文本或 HEX 展示原始记录，并通过隐藏输入捕获键盘与输入法。 */
 export default function SerialDebugPanel({
   sessionId,
+  visible,
   active,
+  state,
+  onReconnect,
   profile,
   records,
   terminalFontFamilyMode,
@@ -130,8 +143,10 @@ export default function SerialDebugPanel({
   onSave,
   t,
 }: SerialDebugPanelProps) {
+  const { pushToast } = useNotices();
   const [mode, setMode] = useState<DisplayMode>("text");
   const [sendMode, setSendMode] = useState<SendMode>("text");
+  const [inputSessionId, setInputSessionId] = useState(sessionId);
   const [hexSendBuffer, setHexSendBuffer] = useState("");
   const [captureValue, setCaptureValue] = useState("");
   const [scrollTop, setScrollTop] = useState(0);
@@ -157,14 +172,22 @@ export default function SerialDebugPanel({
       rx: new TextDecoder(label, { fatal: false }),
       tx: new TextDecoder(label, { fatal: false }),
     };
-    return new Map(
-      records.map((record) => [
+    const decoded = new Map<string, string>();
+    for (const record of records) {
+      if (record.direction === "reconnect") {
+        // 旧设备末尾的残缺多字节字符不能与新连接的字节拼接。
+        decoders.rx.decode();
+        decoders.tx.decode();
+        continue;
+      }
+      decoded.set(
         record.id,
         decoders[record.direction].decode(new Uint8Array(record.data), {
           stream: true,
         }),
-      ]),
-    );
+      );
+    }
+    return decoded;
   }, [profile.encoding, records]);
   const textLines = useMemo(() => {
     const lines: TextDisplayLine[] = [];
@@ -196,6 +219,11 @@ export default function SerialDebugPanel({
         blockId = record.id;
         lineIndex = 0;
         previousWasCr = false;
+      }
+      if (record.direction === "reconnect") {
+        flushLine(true);
+        direction = null;
+        return;
       }
       const decoded = decodedText.get(record.id) ?? "";
       Array.from(decoded).forEach((character) => {
@@ -254,6 +282,17 @@ export default function SerialDebugPanel({
         blockId = record.id;
         lineIndex = 0;
       }
+      if (record.direction === "reconnect") {
+        lines.push({
+          id: record.id,
+          timestamp: record.timestamp,
+          direction: "reconnect",
+          data: [],
+          offset: absoluteOffset,
+        });
+        direction = null;
+        return;
+      }
       record.data.forEach((byte) => {
         if (!data.length) {
           lineOffset = absoluteOffset;
@@ -282,53 +321,61 @@ export default function SerialDebugPanel({
     inputRef.current?.focus({ preventScroll: true });
   }
 
+  // 重连保留收发模式，在新连接第一次显示前清除旧连接未完成的输入。
+  if (inputSessionId !== sessionId) {
+    setInputSessionId(sessionId);
+    setCaptureValue("");
+    setHexSendBuffer("");
+  }
+
+  useLayoutEffect(() => {
+    composingRef.current = false;
+  }, [sessionId]);
+
   useEffect(() => {
     if (!active) return;
     queueMicrotask(() => inputRef.current?.focus({ preventScroll: true }));
-  }, [active]);
+  }, [active, sessionId]);
 
-  useEffect(() => {
+  // 切换或关闭标签后，在浏览器绘制前按新视口排版，隐藏期间保留上次有效行宽。
+  useLayoutEffect(() => {
+    if (!visible) return;
     const monitor = monitorRef.current;
     const textMeasure = textMeasureRef.current;
     if (!monitor || !textMeasure) return;
     const monitorElement = monitor;
     const textMeasureElement = textMeasure;
 
-    function updateBytesPerLine() {
+    /** 容器或测量字符没有参与布局时，不能用零宽度推算换行位置。 */
+    function updateTextCharsPerLine() {
+      const width = monitorElement.clientWidth;
+      const characterWidth = textMeasureElement.getBoundingClientRect().width;
+      if (width <= 0 || characterWidth <= 0) return;
       const monitorStyle = window.getComputedStyle(monitorElement);
       const horizontalPadding =
         Number.parseFloat(monitorStyle.paddingLeft) +
         Number.parseFloat(monitorStyle.paddingRight);
       const metadataWidth = 170 + 34;
       const rowPadding = 12;
-      const textWidth = Math.max(
-        1,
-        monitorElement.clientWidth -
-          horizontalPadding -
-          metadataWidth -
-          rowPadding -
-          16,
-      );
-      const characterWidth = Math.max(
-        1,
-        textMeasureElement.getBoundingClientRect().width,
-      );
+      const textWidth =
+        width - horizontalPadding - metadataWidth - rowPadding - 16;
+      if (textWidth <= 0) return;
       setTextCharsPerLine(Math.max(1, Math.floor(textWidth / characterWidth)));
     }
 
-    updateBytesPerLine();
-    const observer = new ResizeObserver(updateBytesPerLine);
+    updateTextCharsPerLine();
+    const observer = new ResizeObserver(updateTextCharsPerLine);
     observer.observe(monitorElement);
     return () => observer.disconnect();
-  }, [terminalFontFamilyMode, normalizedFontSize]);
+  }, [visible, terminalFontFamilyMode, normalizedFontSize]);
 
   useLayoutEffect(() => {
-    if (!shouldFollowOutputRef.current) return;
+    if (!visible || !shouldFollowOutputRef.current) return;
     const monitor = monitorRef.current;
-    if (!monitor) return;
+    if (!monitor || monitor.clientHeight <= 0) return;
     monitor.scrollTop = monitor.scrollHeight;
     setScrollTop(monitor.scrollTop);
-  }, [displayLength, mode, records, rowHeight, textCharsPerLine]);
+  }, [visible, displayLength, mode, records, rowHeight, textCharsPerLine]);
 
   function selectMode(nextMode: DisplayMode) {
     setMode(nextMode);
@@ -344,21 +391,26 @@ export default function SerialDebugPanel({
     queueMicrotask(focusInput);
   }
 
-  function sendHexInput(value: string) {
-    const normalized = value
-      .replace(/0x/gi, "")
-      .replace(/[^\da-f]/gi, "")
-      .toUpperCase();
-    if (!normalized) return;
-    const combined = `${hexSendBuffer}${normalized}`;
-    const completeLength = combined.length - (combined.length % 2);
-    const complete = combined.slice(0, completeLength);
-    setHexSendBuffer(combined.slice(completeLength));
-    if (!complete) return;
-    const bytes = complete
-      .match(/.{2}/g)
-      ?.map((part) => Number.parseInt(part, 16));
-    if (bytes?.length) void onSendBinary(bytes);
+  /** 异步发送失败时提示用户，避免丢失错误或自动重发部分已写入的数据。 */
+  function reportSendError(error: unknown) {
+    pushToast({ level: "error", message: translateAppError(error, t) });
+  }
+
+  /** 先完整校验本次输入，粘贴错误时丢弃整段并清除残留半字节。 */
+  function sendInput(value: string, paste = false) {
+    if (!value || state !== "connected") return;
+    if (sendMode === "text") {
+      const text = normalizeSerialText(value, profile.lineEnding);
+      if (text) void onSendText(text).catch(reportSendError);
+      return;
+    }
+    const parsed = parseSerialHex(value, hexSendBuffer, paste);
+    setHexSendBuffer(parsed?.pending ?? "");
+    if (!parsed) {
+      pushToast({ level: "error", message: t("serial.debug.invalidHex") });
+    } else if (parsed.bytes.length) {
+      void onSendBinary(parsed.bytes).catch(reportSendError);
+    }
   }
 
   const menuItems: ContextMenuItem[] = [
@@ -492,9 +544,13 @@ export default function SerialDebugPanel({
                     <strong>
                       {line.timestamp === null
                         ? ""
-                        : line.direction.toUpperCase()}
+                        : line.direction === "reconnect"
+                          ? "↻"
+                          : line.direction.toUpperCase()}
                     </strong>
                     <code className="serial-monitor-hex-data">
+                      {line.direction === "reconnect" &&
+                        t("serial.debug.reconnected")}
                       {Array.from(
                         { length: Math.ceil(line.data.length / 4) },
                         (_, groupIndex) => (
@@ -552,9 +608,15 @@ export default function SerialDebugPanel({
                     <strong>
                       {line.timestamp === null
                         ? ""
-                        : line.direction.toUpperCase()}
+                        : line.direction === "reconnect"
+                          ? "↻"
+                          : line.direction.toUpperCase()}
                     </strong>
-                    <code className="serial-monitor-text">{line.text}</code>
+                    <code className="serial-monitor-text">
+                      {line.direction === "reconnect"
+                        ? t("serial.debug.reconnected")
+                        : line.text}
+                    </code>
                   </div>
                 ))}
           </div>
@@ -570,8 +632,10 @@ export default function SerialDebugPanel({
         M
       </span>
       <textarea
+        key={sessionId}
         ref={inputRef}
         className="serial-keyboard-capture"
+        readOnly={state !== "connected"}
         value={captureValue}
         aria-label={t("serial.debug.keyboardInput")}
         autoCapitalize="off"
@@ -584,12 +648,7 @@ export default function SerialDebugPanel({
             return;
           }
           setCaptureValue("");
-          if (!value) return;
-          if (sendMode === "hex") {
-            sendHexInput(value);
-          } else {
-            void onSendText(value);
-          }
+          sendInput(value);
         }}
         onCompositionStart={() => {
           composingRef.current = true;
@@ -598,41 +657,43 @@ export default function SerialDebugPanel({
           composingRef.current = false;
           const value = event.currentTarget.value;
           setCaptureValue("");
-          if (!value) return;
-          if (sendMode === "hex") {
-            sendHexInput(value);
-          } else {
-            void onSendText(value);
-          }
+          sendInput(value);
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return;
+          if (event.nativeEvent.isComposing || composingRef.current) return;
+          if (state !== "connected") {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              if (state === "disconnected" && !event.repeat)
+                void onReconnect().catch(reportSendError);
+            }
+            return;
+          }
           if (sendMode === "hex") {
-            if (event.ctrlKey && event.key.toLowerCase() === "v") return;
+            if (
+              (event.ctrlKey || event.metaKey) &&
+              event.key.toLowerCase() === "v"
+            )
+              return;
             if (event.key === "Backspace") {
               event.preventDefault();
               setHexSendBuffer((current) => current.slice(0, -1));
               return;
             }
-            if (event.key.length > 1 || /\s/.test(event.key)) {
+            if (event.key.length > 1) {
               event.preventDefault();
             }
             return;
           }
           const sequence = resolveControlSequence(event, profile.lineEnding);
-          if (!sequence) return;
+          if (sequence === null) return;
           event.preventDefault();
-          void onSendText(sequence);
+          if (sequence && !(event.key === "Enter" && event.repeat))
+            void onSendText(sequence).catch(reportSendError);
         }}
         onPaste={(event) => {
           event.preventDefault();
-          const value = event.clipboardData.getData("text");
-          if (!value) return;
-          if (sendMode === "hex") {
-            sendHexInput(value);
-          } else {
-            void onSendText(value);
-          }
+          sendInput(event.clipboardData.getData("text"), true);
         }}
       />
       {sendMode === "hex" ? (

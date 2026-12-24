@@ -26,8 +26,12 @@ type TerminalPaneTreeProps = {
   getSessionReason: (sessionId: string) => DisconnectReason | null;
   bellPendingBySession: Record<string, boolean>;
   getSessionBanner: (sessionId: string) => string | null;
+  getSessionContentKey: (sessionId: string) => string;
   getSessionShellClass: (sessionId: string) => string;
-  renderSessionOverlay: (sessionId: string) => React.ReactNode;
+  renderSessionOverlay: (
+    sessionId: string,
+    visible: boolean,
+  ) => React.ReactNode;
   onFocusPane: (paneId: string) => void;
   onSwitchSession: (sessionId: string) => void;
   onReorderPaneSessions: (
@@ -106,6 +110,7 @@ function PaneNodeView({
   getSessionReason,
   bellPendingBySession,
   getSessionBanner,
+  getSessionContentKey,
   getSessionShellClass,
   renderSessionOverlay,
   onFocusPane,
@@ -141,6 +146,7 @@ function PaneNodeView({
             getSessionReason={getSessionReason}
             bellPendingBySession={bellPendingBySession}
             getSessionBanner={getSessionBanner}
+            getSessionContentKey={getSessionContentKey}
             getSessionShellClass={getSessionShellClass}
             renderSessionOverlay={renderSessionOverlay}
             onFocusPane={onFocusPane}
@@ -180,6 +186,7 @@ function PaneNodeView({
             getSessionReason={getSessionReason}
             bellPendingBySession={bellPendingBySession}
             getSessionBanner={getSessionBanner}
+            getSessionContentKey={getSessionContentKey}
             getSessionShellClass={getSessionShellClass}
             renderSessionOverlay={renderSessionOverlay}
             onFocusPane={onFocusPane}
@@ -214,6 +221,7 @@ function PaneNodeView({
       getSessionGroupColor={getSessionGroupColor}
       bellPendingBySession={bellPendingBySession}
       getSessionBanner={getSessionBanner}
+      getSessionContentKey={getSessionContentKey}
       getSessionShellClass={getSessionShellClass}
       renderSessionOverlay={renderSessionOverlay}
       onFocusPane={onFocusPane}
@@ -257,6 +265,7 @@ function LeafPaneView({
   getSessionGroupColor,
   bellPendingBySession,
   getSessionBanner,
+  getSessionContentKey,
   getSessionShellClass,
   renderSessionOverlay,
   onFocusPane,
@@ -491,7 +500,7 @@ function LeafPaneView({
             paneAutocomplete.items.length > 0;
           return (
             <div
-              key={sessionId}
+              key={getSessionContentKey(sessionId)}
               className={`terminal-container-shell ${shellClass} ${activeSession ? "active" : ""}`}
             >
               {hasTerminalSurface ? (
@@ -507,7 +516,7 @@ function LeafPaneView({
                   onContextMenu={(event) => onPaneContextMenu(sessionId, event)}
                 />
               ) : null}
-              {renderSessionOverlay(sessionId)}
+              {renderSessionOverlay(sessionId, activeSession)}
               {showAutocomplete && (
                 <div
                   className={`terminal-autocomplete terminal-autocomplete-${paneAutocompleteAnchor.placement}`}
