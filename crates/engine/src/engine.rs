@@ -305,6 +305,17 @@ impl Engine {
         local_path: &str,
         remote_path: &str,
     ) -> Result<SftpProgress, EngineError> {
+        self.sftp_upload_checked(session_id, local_path, remote_path, None)
+    }
+
+    /// 将版本约束随任务一起入队，避免等待中的编辑回传覆盖已变化的远端文件。
+    pub fn sftp_upload_checked(
+        &self,
+        session_id: &str,
+        local_path: &str,
+        remote_path: &str,
+        expected: Option<crate::SftpTargetVersion>,
+    ) -> Result<SftpProgress, EngineError> {
         let (resp_tx, resp_rx) = oneshot::channel();
         let handle = self
             .sessions
@@ -316,6 +327,7 @@ impl Engine {
         handle
             .tx
             .send(SessionCommand::SftpUpload {
+                expected,
                 local_path: local_path.to_string(),
                 remote_path: remote_path.to_string(),
                 respond_to: resp_tx,

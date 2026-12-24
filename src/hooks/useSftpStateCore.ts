@@ -2,7 +2,14 @@
  * SFTP 状态核心 Hook。
  * 职责：维护目录视图、传输进度与文件操作流程。
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { CreateAppEventInput } from "@/features/events/core/appEvents";
 import type { Translate, TranslationKey } from "@/i18n";
@@ -44,6 +51,7 @@ import {
 } from "@/features/sftp/core/transferState";
 
 type UseSftpStateProps = {
+  onTransferFinished?: (progress: SftpProgress) => void;
   enabled: boolean;
   active: boolean;
   activeSessionId: string | null;
@@ -75,6 +83,7 @@ type UseSftpStateResult = {
 
 /** SFTP 目录与传输状态管理。 */
 export default function useSftpState({
+  onTransferFinished,
   enabled,
   active,
   activeSessionId,
@@ -195,8 +204,11 @@ export default function useSftpState({
     );
   }
 
-  /** 同步活动传输进度，供全局传输中心展示。 */
-  function syncProgressEntry(payload: SftpProgress) {
+  /** 持续使用最新会话信息，避免重新注册高频进度监听器时漏掉终态。 */
+  const syncProgressEntry = useEffectEvent((payload: SftpProgress) => {
+    if (payload.status !== "running" && payload.status !== "queued") {
+      onTransferFinished?.(payload);
+    }
     const next = syncRunningSftpTransfer(
       runningTransfersByIdRef.current,
       payload,
@@ -204,7 +216,7 @@ export default function useSftpState({
     if (next === runningTransfersByIdRef.current) return;
     runningTransfersByIdRef.current = next;
     setRunningTransfersById(next);
-  }
+  });
 
   function clearFileView(sessionId: string) {
     updateFileView(sessionId, "", []);
@@ -361,7 +373,7 @@ export default function useSftpState({
         [file],
         currentPath,
       );
-      await refreshAfterWrite();
+      if (transferProgress.durationMs != null) await refreshAfterWrite();
       setBusyMessage(null);
       if (transferProgress.status === "cancelled") {
         appendTransferEvent({
@@ -432,7 +444,7 @@ export default function useSftpState({
         normalizedPaths,
         currentPath,
       );
-      await refreshAfterWrite();
+      if (transferProgress.durationMs != null) await refreshAfterWrite();
       setBusyMessage(null);
       if (transferProgress.status === "cancelled") {
         appendTransferEvent({
@@ -614,7 +626,7 @@ export default function useSftpState({
   }
 
   /**
-   * 取消指定会话中的指定运行任务。
+   * 取消指定会话中的排队或运行任务。
    *
    * 取消请求会发给后端真实传输任务，而不是只在前端隐藏进度。
    * 任务最终状态会由后端进度事件回写为 `cancelled`。
@@ -687,12 +699,14 @@ export default function useSftpState({
     enabled,
   ]);
 
+  const trackTransfers = !!onTransferFinished;
   useEffect(() => {
+    if (!trackTransfers) return;
     let cancelled = false;
     let teardown: (() => void) | null = null;
     const registerListeners = async () => {
       const progressUnlisten = await registerSftpProgressListener((payload) => {
-        syncProgressEntry(payload);
+        if (!cancelled) syncProgressEntry(payload);
       });
       if (cancelled) {
         progressUnlisten();
@@ -705,7 +719,7 @@ export default function useSftpState({
       cancelled = true;
       teardown?.();
     };
-  }, []);
+  }, [trackTransfers]);
 
   // 会话建立后的目录初始化统一走 loadHomePath -> readDirectory 这条链路，
   // 不能再额外监听 currentPath 自动 refresh，否则首连时会把同一路径重复 list 一次。

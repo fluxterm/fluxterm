@@ -86,6 +86,7 @@ import { isMacOS } from "@/utils/platform";
 import useSessionController from "@/hooks/useSessionController";
 import useTerminalController from "@/hooks/useTerminalController";
 import useSftpController from "@/hooks/useSftpController";
+import useTransferHistory from "@/main/hooks/useTransferHistory";
 import useCommandHistoryState from "@/hooks/useCommandHistoryState";
 import useAiState from "@/hooks/useAiState";
 import useSshTunnelState from "@/hooks/useSshTunnelState";
@@ -1332,30 +1333,6 @@ export default function AppShell() {
     );
   }, [floatingWidgetKey, floatingWidgets.files, isMainSlotVisible, slotGroups]);
 
-  const { sftpState, sftpActions } = useSftpController({
-    enabled: sftpEnabled,
-    active: filesWidgetVisible,
-    activeSessionId: sessionState.activeSessionId,
-    activeSession: sessionState.activeSession,
-    activeSessionProfile: sessionState.activeSessionProfile,
-    activeSessionState: sessionState.activeSessionState,
-    sessionStatesRef: sessionRefs.sessionStatesRef,
-    isLocalSession: sessionActions.isLocalSession,
-    appendAppEvent: sessionActions.appendAppEvent,
-    setBusyMessage: sessionActions.setBusyMessage,
-    t,
-  });
-  const {
-    refreshList,
-    openRemoteDir,
-    uploadFile,
-    uploadDroppedPaths,
-    downloadFile,
-    cancelTransfer,
-    createFolder,
-    rename: renameEntry,
-    remove: removeEntry,
-  } = sftpActions;
   const transferProfileLabelsById = useMemo(() => {
     const result: Record<string, string> = {};
     profiles.forEach((profile) => {
@@ -1383,6 +1360,43 @@ export default function AppShell() {
     });
     return result;
   }, [sessionState.appEvents]);
+  const { records: transferRecords, recordTransfer } = useTransferHistory(
+    !floatingWidgetKey,
+    sessionState.appEvents,
+  );
+  const { sftpState, sftpActions } = useSftpController({
+    enabled: sftpEnabled,
+    onTransferFinished: floatingWidgetKey
+      ? undefined
+      : (progress) =>
+          recordTransfer(
+            progress,
+            transferSessionProfileIds[progress.sessionId] ??
+              transferRecentProfileIdsBySession[progress.sessionId] ??
+              null,
+          ),
+    active: filesWidgetVisible,
+    activeSessionId: sessionState.activeSessionId,
+    activeSession: sessionState.activeSession,
+    activeSessionProfile: sessionState.activeSessionProfile,
+    activeSessionState: sessionState.activeSessionState,
+    sessionStatesRef: sessionRefs.sessionStatesRef,
+    isLocalSession: sessionActions.isLocalSession,
+    appendAppEvent: sessionActions.appendAppEvent,
+    setBusyMessage: sessionActions.setBusyMessage,
+    t,
+  });
+  const {
+    refreshList,
+    openRemoteDir,
+    uploadFile,
+    uploadDroppedPaths,
+    downloadFile,
+    cancelTransfer,
+    createFolder,
+    rename: renameEntry,
+    remove: removeEntry,
+  } = sftpActions;
   const transferTasks = useMemo<SftpTransferTaskView[]>(
     () =>
       sftpState.runningTransfers.map((task) => {
@@ -1405,25 +1419,18 @@ export default function AppShell() {
   );
   const transferHistory = useMemo<SftpTransferHistoryItem[]>(
     () =>
-      sessionState.appEvents.filter(isSftpTransferEvent).map((event) => {
-        const sessionProfileId = event.sessionId
-          ? transferSessionProfileIds[event.sessionId]
-          : null;
+      transferRecords.map((record) => {
+        const profileId =
+          record.profileId ?? transferSessionProfileIds[record.sessionId];
         return {
-          event,
+          ...record,
           sessionLabel:
-            (event.profileId && transferProfileLabelsById[event.profileId]) ||
-            (sessionProfileId && transferProfileLabelsById[sessionProfileId]) ||
-            event.sessionId ||
+            (profileId && transferProfileLabelsById[profileId]) ||
+            record.sessionId ||
             t("session.defaultName"),
         };
       }),
-    [
-      sessionState.appEvents,
-      t,
-      transferProfileLabelsById,
-      transferSessionProfileIds,
-    ],
+    [transferRecords, t, transferProfileLabelsById, transferSessionProfileIds],
   );
   const activeSftpAvailability = useMemo(() => {
     const activeSessionId = sessionState.activeSessionId;
@@ -1756,12 +1763,8 @@ export default function AppShell() {
         type: "transfers:request-snapshot",
       } satisfies FloatingTransfersMessage);
     },
-    deps: [
-      cancelTransfer,
-      handleFloatingTransferCancelResult,
-      transferHistory,
-      transferTasks,
-    ],
+    // 动作回调由同步 Hook 单独更新，仅在快照内容变化时广播。
+    deps: [transferHistory, transferTasks],
   });
 
   useFloatingWidgetSnapshotSync<FloatingEventsMessage>({
@@ -3093,25 +3096,28 @@ export default function AppShell() {
     setSlotGroups((prev) => moveWidgetToSlot(prev, key, slot));
   }
 
+  /** 优先唤起已有的传输面板，避免从状态栏查看历史时重复占用底部槽位。 */
   function handleOpenTransfersWidget() {
-    // 仅在用户主动点击状态栏传输指示器时展开并切换，不在传输开始时自动打断当前布局。
     if (floatingWidgets.transfers || floatingOrigins.transfers) {
       void focusFloatingWidget("transfers");
       return;
     }
+    const slot = Object.keys(slotGroups).find(
+      (key) => slotGroups[key].active === "transfers",
+    );
+    if (slot) {
+      setWidgetCollapsed(
+        slot === "bottom"
+          ? "bottom"
+          : slot.startsWith("left:")
+            ? "left"
+            : "right",
+        false,
+      );
+      return;
+    }
     setWidgetCollapsed("bottom", false);
-    setSlotGroups((prev) => {
-      const bottomGroup = prev.bottom;
-      if (!bottomGroup) return prev;
-      if (bottomGroup.active === "transfers") return prev;
-      return {
-        ...prev,
-        bottom: {
-          ...bottomGroup,
-          active: "transfers",
-        },
-      };
-    });
+    setSlotGroups((prev) => moveWidgetToSlot(prev, "transfers", "bottom"));
   }
 
   async function handleSendSelectionToAi(text: string) {

@@ -17,9 +17,10 @@ const SSH_TUNNEL_SOCKS_HANDSHAKE_FAILED_CODE: &str = "ssh_tunnel_socks_handshake
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+mod transfers;
 use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
+use transfers::{Request, TransferQueue};
 
 use fluxterm_logging::{duration, endpoint, log_line};
 use russh::client;
@@ -34,9 +35,7 @@ use uuid::Uuid;
 use crate::auth::{AuthPurpose, authenticate};
 use crate::error::EngineError;
 use crate::sftp::{
-    SftpTransferIdentity, next_transfer_id, sftp_download, sftp_download_dir, sftp_home, sftp_list,
-    sftp_mkdir, sftp_remove, sftp_rename, sftp_resolve_path, sftp_stat, sftp_upload,
-    sftp_upload_paths,
+    sftp_home, sftp_list, sftp_mkdir, sftp_remove, sftp_rename, sftp_resolve_path, sftp_stat,
 };
 use crate::ssh_transport::{JumpHostSpec, connect_ssh_client};
 use crate::terminal_output::{OutputAck, OutputWindow};
@@ -59,51 +58,29 @@ pub struct SessionHandle {
     pub(crate) output_ack: OutputAck,
 }
 
-/// 为单个传输任务捕获准确的终态进度，同时继续向应用转发原始事件。
-fn capture_terminal_sftp_progress(
-    on_event: &EventCallback,
-) -> (EventCallback, Arc<StdMutex<Option<SftpProgress>>>) {
-    let terminal_progress = Arc::new(StdMutex::new(None));
-    let terminal_sink = Arc::clone(&terminal_progress);
-    let forward_event = Arc::clone(on_event);
-    let task_callback: EventCallback = Arc::new(move |event| {
-        if let EngineEvent::SftpProgress(progress) = &event
-            && !matches!(progress.status, SftpTransferStatus::Running)
-        {
-            *terminal_sink
-                .lock()
-                .expect("sftp terminal progress mutex poisoned") = Some(progress.clone());
-        }
-        forward_event(event);
-    });
-    (task_callback, terminal_progress)
-}
-
 /// 将传输执行结果与其终态进度合并为命令响应。
 fn resolve_sftp_transfer_response(
     direction: SftpProgressOp,
     target_host: &str,
     elapsed: Duration,
     result: Result<(), EngineError>,
-    terminal_progress: &Arc<StdMutex<Option<SftpProgress>>>,
+    progress: Option<SftpProgress>,
 ) -> Result<SftpProgress, EngineError> {
     let (operation, preposition) = match direction {
         SftpProgressOp::Upload => ("Upload", "to"),
         SftpProgressOp::Download => ("Download", "from"),
     };
     let host = fluxterm_logging::host(target_host);
-    let progress = terminal_progress
-        .lock()
-        .expect("sftp terminal progress mutex poisoned")
-        .take();
     let failed_stats = progress.as_ref().map(|p| (p.transferred, p.failed_items));
     let response = result.and_then(|()| {
-        progress.ok_or_else(|| {
-            EngineError::new(
-                "sftp_terminal_progress_missing",
-                "Transfer completed without terminal progress",
-            )
-        })
+        progress
+            .filter(|task| !matches!(task.status, SftpTransferStatus::Failed))
+            .ok_or_else(|| {
+                EngineError::new(
+                    "sftp_terminal_progress_missing",
+                    "Transfer completed without terminal progress",
+                )
+            })
     });
     match (&response, failed_stats) {
         (Err(error), Some((bytes, failed))) => log_line!(
@@ -145,7 +122,9 @@ fn resolve_sftp_transfer_response(
                 fluxterm_logging::size(task.transferred),
                 duration(elapsed)
             ),
-            SftpTransferStatus::Failed | SftpTransferStatus::Running => log_line!(
+            SftpTransferStatus::Failed
+            | SftpTransferStatus::Running
+            | SftpTransferStatus::Queued => log_line!(
                 Warn,
                 "sftp",
                 "{operation} {preposition} {host} failed (completed={}, failed={}, duration={})",
@@ -208,6 +187,7 @@ pub enum SessionCommand {
         respond_to: tokio::sync::oneshot::Sender<Result<String, EngineError>>,
     },
     SftpUpload {
+        expected: Option<crate::SftpTargetVersion>,
         local_path: String,
         remote_path: String,
         respond_to: tokio::sync::oneshot::Sender<Result<SftpProgress, EngineError>>,
@@ -1021,13 +1001,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     });
     let session = Arc::new(session);
     // 传输串行以限制通道占用和同名目标竞争，目录操作独立排队。
-    let transfers = Arc::new(Mutex::new(()));
+    let mut transfers = TransferQueue::new(Arc::clone(&on_event));
     let browsing = Arc::new(Mutex::new(()));
-
-    // 传输任务使用 transfer_id 作为取消粒度；主循环只负责分发命令和置位取消标记，
-    // 真正的读写执行发生在独立任务中，避免大文件传输期间无法响应取消请求。
-    let transfer_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
     let tunnel_handles: Arc<Mutex<HashMap<String, TunnelHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut terminal_output = Vec::with_capacity(TERMINAL_OUTPUT_BATCH_BYTES);
@@ -1051,7 +1026,9 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     };
     tokio::pin!(input_loop);
     let exit_reason = loop {
+        transfers.start_next(&session, &profile.host);
         tokio::select! {
+            _ = transfers.wait_for_completion() => {}
             _ = &mut input_loop => break "Disconnect requested",
             Some(cmd) = rx.recv() => {
                 match cmd {
@@ -1087,157 +1064,20 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
                             let _ = respond_to.send(sftp_resolve_path(&session_handle, &path).await);
                         });
                     }
-                    SessionCommand::SftpUpload { local_path, remote_path, respond_to } => {
-                        let transfer_id = next_transfer_id();
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
-                        let lane = Arc::clone(&transfers);
-                        let session_handle = Arc::clone(&session);
-                        let session_id = session_id.clone();
-                        let target_host = profile.host.clone();
-                        let on_event = Arc::clone(&on_event);
-                        let transfer_cancellations = Arc::clone(&transfer_cancellations);
-                        tokio::spawn(async move {
-                            let (task_on_event, terminal_progress) =
-                                capture_terminal_sftp_progress(&on_event);
-                            let _permit = lane.lock().await;
-                            let started = Instant::now();
-                            let result = sftp_upload(
-                                &session_handle,
-                                SftpTransferIdentity {
-                                    session_id: &session_id,
-                                    transfer_id: &transfer_id,
-                                },
-                                &local_path,
-                                &remote_path,
-                                &cancel_flag,
-                                &task_on_event,
-                            )
-                            .await;
-                            transfer_cancellations.lock().await.remove(&transfer_id);
-                            let _ = respond_to.send(resolve_sftp_transfer_response(
-                                SftpProgressOp::Upload, &target_host, started.elapsed(),
-                                result,
-                                &terminal_progress,
-                            ));
-                        });
+                    SessionCommand::SftpUpload { local_path, remote_path, expected, respond_to } => {
+                        transfers.enqueue(&session_id, Request::Upload { local_path, remote_path, expected }, respond_to);
                     }
                     SessionCommand::SftpUploadPaths { local_paths, remote_dir, respond_to } => {
-                        let transfer_id = next_transfer_id();
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
-                        let lane = Arc::clone(&transfers);
-                        let session_handle = Arc::clone(&session);
-                        let session_id = session_id.clone();
-                        let target_host = profile.host.clone();
-                        let on_event = Arc::clone(&on_event);
-                        let transfer_cancellations = Arc::clone(&transfer_cancellations);
-                        tokio::spawn(async move {
-                            let (task_on_event, terminal_progress) =
-                                capture_terminal_sftp_progress(&on_event);
-                            let _permit = lane.lock().await;
-                            let started = Instant::now();
-                            let result = sftp_upload_paths(
-                                &session_handle,
-                                SftpTransferIdentity {
-                                    session_id: &session_id,
-                                    transfer_id: &transfer_id,
-                                },
-                                &local_paths,
-                                &remote_dir,
-                                &cancel_flag,
-                                &task_on_event,
-                            )
-                            .await;
-                            transfer_cancellations.lock().await.remove(&transfer_id);
-                            let _ = respond_to.send(resolve_sftp_transfer_response(
-                                SftpProgressOp::Upload, &target_host, started.elapsed(),
-                                result,
-                                &terminal_progress,
-                            ));
-                        });
+                        transfers.enqueue(&session_id, Request::UploadPaths { local_paths, remote_dir }, respond_to);
                     }
                     SessionCommand::SftpDownload { remote_path, local_path, respond_to } => {
-                        let transfer_id = next_transfer_id();
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
-                        let lane = Arc::clone(&transfers);
-                        let session_handle = Arc::clone(&session);
-                        let session_id = session_id.clone();
-                        let target_host = profile.host.clone();
-                        let on_event = Arc::clone(&on_event);
-                        let transfer_cancellations = Arc::clone(&transfer_cancellations);
-                        tokio::spawn(async move {
-                            let (task_on_event, terminal_progress) =
-                                capture_terminal_sftp_progress(&on_event);
-                            let _permit = lane.lock().await;
-                            let started = Instant::now();
-                            let result = sftp_download(
-                                &session_handle,
-                                SftpTransferIdentity {
-                                    session_id: &session_id,
-                                    transfer_id: &transfer_id,
-                                },
-                                &remote_path,
-                                &local_path,
-                                &cancel_flag,
-                                &task_on_event,
-                            )
-                            .await;
-                            transfer_cancellations.lock().await.remove(&transfer_id);
-                            let _ = respond_to.send(resolve_sftp_transfer_response(
-                                SftpProgressOp::Download, &target_host, started.elapsed(),
-                                result,
-                                &terminal_progress,
-                            ));
-                        });
+                        transfers.enqueue(&session_id, Request::Download { remote_path, local_path }, respond_to);
                     }
                     SessionCommand::SftpDownloadDir { remote_path, local_dir, respond_to } => {
-                        let transfer_id = next_transfer_id();
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        transfer_cancellations.lock().await.insert(transfer_id.clone(), Arc::clone(&cancel_flag));
-                        let lane = Arc::clone(&transfers);
-                        let session_handle = Arc::clone(&session);
-                        let session_id = session_id.clone();
-                        let target_host = profile.host.clone();
-                        let on_event = Arc::clone(&on_event);
-                        let transfer_cancellations = Arc::clone(&transfer_cancellations);
-                        tokio::spawn(async move {
-                            let (task_on_event, terminal_progress) =
-                                capture_terminal_sftp_progress(&on_event);
-                            let _permit = lane.lock().await;
-                            let started = Instant::now();
-                            let result = sftp_download_dir(
-                                &session_handle,
-                                SftpTransferIdentity {
-                                    session_id: &session_id,
-                                    transfer_id: &transfer_id,
-                                },
-                                &remote_path,
-                                &local_dir,
-                                &cancel_flag,
-                                &task_on_event,
-                            )
-                            .await;
-                            transfer_cancellations.lock().await.remove(&transfer_id);
-                            let _ = respond_to.send(resolve_sftp_transfer_response(
-                                SftpProgressOp::Download, &target_host, started.elapsed(),
-                                result,
-                                &terminal_progress,
-                            ));
-                        });
+                        transfers.enqueue(&session_id, Request::DownloadDir { remote_path, local_dir }, respond_to);
                     }
                     SessionCommand::SftpCancelTransfer { transfer_id, respond_to } => {
-                        let result = transfer_cancellations
-                            .lock()
-                            .await
-                            .get(&transfer_id)
-                            .cloned()
-                            .ok_or_else(|| EngineError::new("sftp_transfer_not_found", "Transfer task not found"))
-                            .map(|flag| {
-                                flag.store(true, Ordering::Relaxed);
-                            });
-                        let _ = respond_to.send(result.map(|_| ()));
+                        let _ = respond_to.send(transfers.cancel(&transfer_id));
                     }
                     SessionCommand::SftpRename { from, to, respond_to } => {
                         let lane = Arc::clone(&browsing);
@@ -1349,6 +1189,8 @@ pub(crate) async fn run_session_loop(request: SessionLoopRequest) -> Result<(), 
     let session_duration = connected_at.elapsed();
     // 释放已经停止消费的读端，防止 russh 在满通道上等待而无法执行关闭。
     drop(reader);
+    // 保留 SSH 连接供传输关闭文件句柄、清理临时文件，超时后继续关闭会话。
+    transfers.shutdown(SSH_SHUTDOWN_OPERATION_TIMEOUT).await;
     emit_terminal_output_batch(
         &mut output_window,
         &on_event,
@@ -1433,7 +1275,6 @@ mod tests {
     fn session_and_transfer_logs_follow_terminal_status() {
         use crate::types::{SftpProgress, SftpProgressOp, SftpTransferKind, SftpTransferStatus};
         use fluxterm_logging::log::{self, Level};
-        use std::sync::Mutex;
         use std::time::Duration;
 
         // 仅捕获本测试线程的输出，其他并发测试不参与断言。
@@ -1472,6 +1313,9 @@ mod tests {
                 target_name: None,
                 current_item_name: None,
                 transferred: 1024,
+                bytes_per_second: None,
+                duration_ms: None,
+                scanning: false,
                 total: None,
                 completed_items: 18,
                 total_items: None,
@@ -1483,7 +1327,7 @@ mod tests {
                 "192.0.2.1",
                 Duration::from_secs(1),
                 Ok(()),
-                &Arc::new(Mutex::new(Some(task))),
+                Some(task),
             )
             .unwrap();
         }
@@ -1497,7 +1341,7 @@ mod tests {
             "192.0.2.2",
             Duration::from_secs(1),
             Err(failure),
-            &Arc::new(Mutex::new(None)),
+            None,
         )
         .unwrap_err();
         super::log_ssh_disconnect(

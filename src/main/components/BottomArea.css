@@ -240,15 +240,40 @@
   margin: 0;
   background: var(--chrome-status-chip-bg);
   font: inherit;
-  cursor: default;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
   line-height: 1;
 }
 
 .statusbar-transfer-token.active {
   color: color-mix(in srgb, var(--accent) 82%, var(--text-primary));
   border-color: color-mix(in srgb, var(--accent-soft) 62%, var(--border-soft));
-  cursor: pointer;
+}
+
+.statusbar-transfer-token.active svg {
   animation: statusbar-transfer-blink 1s ease-in-out infinite;
+}
+
+/* 显示双向速度时允许状态栏按可用宽度换行，保留右侧的锁屏等操作。 */
+.statusbar-row:has(.statusbar-transfer-token.active) {
+  height: auto;
+}
+
+.statusbar-right:has(.statusbar-transfer-token.active) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 4px;
+}
+
+.statusbar-transfer-token [data-slot$="-rate"] {
+  min-width: 8.5ch;
+  text-align: right;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .statusbar-transfer-token.active svg {
+    animation: none;
+  }
 }
 
 .statusbar-transfer-token.active:hover {

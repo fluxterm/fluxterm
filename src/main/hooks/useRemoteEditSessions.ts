@@ -96,6 +96,15 @@ export default function useRemoteEditSessions({
     void registerRemoteEditListener((payload) => {
       const previous =
         remoteEditSessionsRef.current[payload.instanceId] ?? null;
+      if (
+        payload.status === "upload_cancelled" &&
+        previous?.status !== "upload_cancelled"
+      ) {
+        pushToast({
+          level: "info",
+          message: t("log.event.uploadCancelled", { name: payload.fileName }),
+        });
+      }
       if (previous?.status === "uploading" && payload.status === "synced") {
         pushToast({
           level: "success",

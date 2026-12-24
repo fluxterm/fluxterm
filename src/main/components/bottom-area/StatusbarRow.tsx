@@ -9,7 +9,10 @@ import {
 } from "react-icons/fi";
 import type { Locale, Translate } from "@/i18n";
 import type { ResourceMonitorStatus, SessionResourceSnapshot } from "@/types";
-import type { RunningSftpTransfer } from "@/features/sftp/core/transferState";
+import {
+  summarizeTransfers,
+  type RunningSftpTransfer,
+} from "@/features/sftp/core/transferState";
 import { FLUXTERM_ISSUES_URL } from "@/constants/links";
 import { formatDateTime } from "@/utils/format";
 import type { TerminalStats } from "@/main/components/bottom-area/BottomArea.types";
@@ -58,21 +61,26 @@ export default function StatusbarRow({
 }: StatusbarRowProps) {
   const [resourcePopoverOpen, setResourcePopoverOpen] = useState(false);
 
-  const transferHint = useMemo(() => {
-    // 仅统计运行中的上传/下载任务，用于状态栏常驻指示器与点击行为控制。
-    const progresses = runningTransfers.map((item) => item.progress);
-    const runningUploads = progresses.filter(
-      (item) => item.status === "running" && item.op === "upload",
-    ).length;
-    const runningDownloads = progresses.filter(
-      (item) => item.status === "running" && item.op === "download",
-    ).length;
-    return {
-      runningUploads,
-      runningDownloads,
-      hasTransfer: runningUploads > 0 || runningDownloads > 0,
-    };
-  }, [runningTransfers]);
+  const { upload, download, queued } = useMemo(
+    () => summarizeTransfers(runningTransfers),
+    [runningTransfers],
+  );
+  const uploadRate =
+    upload.rate == null ? "--" : `${formatBytes(upload.rate)}/s`;
+  const downloadRate =
+    download.rate == null ? "--" : `${formatBytes(download.rate)}/s`;
+  const transferHint = [
+    t("widget.transfers"),
+    upload.count
+      ? `${t("actions.upload")} × ${upload.count}  ${uploadRate}`
+      : null,
+    download.count
+      ? `${t("actions.download")} × ${download.count}  ${downloadRate}`
+      : null,
+    queued ? t("transfers.queuedCount", { count: queued }) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const showResourceStatus = resourceMonitorEnabled;
   const resourceStatus = resourceMonitorStatus;
@@ -232,22 +240,27 @@ export default function StatusbarRow({
           <span className="statusbar-ai-chip">
             {t("status.ai")} {activeAiConfigName || t("status.ai.unset")}
           </span>
-          <div className="statusbar-transfer" aria-live="polite">
+          <div className="statusbar-transfer">
             <button
               type="button"
               data-ui="statusbar-transfer-button"
-              className={`statusbar-transfer-token ${transferHint.hasTransfer ? "active" : "idle"}`.trim()}
-              aria-label={
-                transferHint.hasTransfer
-                  ? `${t("actions.upload")} ${transferHint.runningUploads} / ${t("actions.download")} ${transferHint.runningDownloads}`
-                  : `${t("actions.upload")} / ${t("actions.download")}`
-              }
-              onClick={() => {
-                // 仅在存在运行任务时允许打开传输组件。
-                if (transferHint.hasTransfer) onOpenTransfersWidget();
-              }}
+              className={`statusbar-transfer-token ${runningTransfers.length ? "active" : "idle"}`}
+              aria-label={transferHint}
+              title={transferHint}
+              onClick={onOpenTransfersWidget}
             >
               <FiRepeat />
+              {upload.count > 0 && (
+                <span data-slot="upload-rate">↑ {uploadRate}</span>
+              )}
+              {download.count > 0 && (
+                <span data-slot="download-rate">↓ {downloadRate}</span>
+              )}
+              {queued > 0 && (
+                <span data-slot="queued-count">
+                  {t("transfers.queuedCount", { count: queued })}
+                </span>
+              )}
             </button>
           </div>
           <button

@@ -2,20 +2,19 @@
  * 浮动传输面板同步协议。
  * 职责：定义主窗口与浮动传输面板之间共享的最小状态快照与动作消息。
  */
-import type { AppEvent } from "@/types";
+import type { TransferHistoryRecord } from "@/features/sftp/core/transferHistory";
 import type { RunningSftpTransfer } from "@/features/sftp/core/transferState";
 
 /** 浮动传输面板与主窗口之间共享的 BroadcastChannel 名称。 */
 export const WIDGET_TRANSFERS_CHANNEL = "fluxterm-transfers-sync";
 
-/** 带会话标签的全局运行任务视图。 */
+/** 带会话标签的全局活动任务视图。 */
 export type SftpTransferTaskView = RunningSftpTransfer & {
   sessionLabel: string;
 };
 
 /** 带会话标签的全局传输历史视图。 */
-export type SftpTransferHistoryItem = {
-  event: AppEvent;
+export type SftpTransferHistoryItem = TransferHistoryRecord & {
   sessionLabel: string;
 };
 

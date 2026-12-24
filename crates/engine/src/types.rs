@@ -233,6 +233,13 @@ pub struct TerminalSize {
     pub rows: u16,
 }
 
+/// 编辑回传期望的远端版本，由执行上传的会话在出队后校验。
+#[derive(Debug, Clone, Copy)]
+pub struct SftpTargetVersion {
+    pub mtime: Option<u64>,
+    pub size: Option<u64>,
+}
+
 /// SFTP 传输方向。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,6 +261,7 @@ pub enum SftpTransferKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SftpTransferStatus {
+    Queued,
     Running,
     Success,
     PartialSuccess,
@@ -275,6 +283,12 @@ pub struct SftpProgress {
     pub target_name: Option<String>,
     pub current_item_name: Option<String>,
     pub transferred: u64,
+    /// 最近采样窗口内每秒传输的有效字节数，首个样本之前为空。
+    pub bytes_per_second: Option<u64>,
+    /// 终态的实际执行耗时，等待队列中取消的任务没有执行耗时。
+    pub duration_ms: Option<u64>,
+    /// 扫描尚未结束时，总大小和项目数仅代表当前已发现的内容。
+    pub scanning: bool,
     pub total: Option<u64>,
     pub completed_items: u64,
     pub total_items: Option<u64>,

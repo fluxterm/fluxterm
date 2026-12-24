@@ -11,3 +11,7 @@ export const PERSISTENCE_SAVE_DEBOUNCE_MS = 500;
 
 /** 备份前等待各窗口提交配置的最长时间。 */
 export const PERSISTENCE_FLUSH_TIMEOUT_MS = 15_000;
+
+/** 传输历史单独保留最近十项，避免会话事件将其挤出。 */
+export const TRANSFER_HISTORY_LIMIT = 10;
+export const TRANSFER_HISTORY_KEY = "fluxterm.transferHistory";

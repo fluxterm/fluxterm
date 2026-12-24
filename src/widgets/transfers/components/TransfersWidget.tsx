@@ -1,16 +1,20 @@
 /**
  * 全局传输中心。
- * 职责：展示所有 SSH 会话正在运行的 SFTP 任务及全局传输历史。
+ * 职责：展示所有 SSH 会话的执行中、等待中任务及全局传输历史。
  */
 import { useState } from "react";
 import { FiDownload, FiLoader, FiUpload } from "react-icons/fi";
 import type { Locale, Translate } from "@/i18n";
-import type { AppEvent, SftpProgress } from "@/types";
 import type {
   SftpTransferHistoryItem,
   SftpTransferTaskView,
 } from "@/features/sftp/core/widgetTransfersSync";
-import { getSftpTransferKey } from "@/features/sftp/core/transferState";
+import {
+  formatTransferDuration,
+  getSftpTransferKey,
+  resolveTransferProgress,
+  summarizeTransfers,
+} from "@/features/sftp/core/transferState";
 import { formatBytes, formatTime } from "@/utils/format";
 import Button from "@/components/ui/button";
 import "./TransfersWidget.css";
@@ -23,38 +27,91 @@ type TransfersWidgetProps = {
   t: Translate;
 };
 
-/** 过滤事件插值变量，只保留翻译函数支持的标量。 */
-function normalizeEventVars(event: AppEvent) {
-  if (!event.vars) return undefined;
-  return Object.fromEntries(
-    Object.entries(event.vars).filter(
-      (entry): entry is [string, string | number] =>
-        typeof entry[1] === "string" || typeof entry[1] === "number",
-    ),
+/** 历史保留最终结果，耗时和平均速度只包含实际执行期。 */
+function TransferHistoryRow({
+  item,
+  locale,
+  t,
+}: {
+  item: SftpTransferHistoryItem;
+  locale: Locale;
+  t: Translate;
+}) {
+  const { status, durationMs, transferred, failedItems, completedItems } = item;
+  const name = item.batch ? t("transfers.batch") : item.name;
+  const result =
+    status === "success"
+      ? t("log.transferSuccess")
+      : status === "cancelled"
+        ? t("log.transferCancelled")
+        : status === "partial_success"
+          ? t("log.transferPartialSuccess", { failed: failedItems })
+          : t("log.transferFailed");
+  const level =
+    status === "success"
+      ? "success"
+      : status === "cancelled"
+        ? "info"
+        : "error";
+  const average =
+    durationMs && transferred ? (transferred * 1000) / durationMs : null;
+  return (
+    <article
+      className={`transfer-history-item ${level}`}
+      data-slot="transfer-history-item"
+      data-state={status}
+    >
+      <div className="transfer-detail-row">
+        <strong className="transfer-history-session" title={item.sessionLabel}>
+          {item.sessionLabel}
+        </strong>
+        <time className="transfer-history-time">
+          {formatTime(item.timestamp / 1000, locale)}
+        </time>
+      </div>
+      <div className="transfer-detail-row">
+        <span>
+          {item.op === "upload" ? t("log.upload") : t("log.download")}
+        </span>
+        <span className="transfer-history-message" title={name}>
+          {name}
+        </span>
+      </div>
+      <div className="transfer-detail-row transfer-metrics">
+        <span className="transfer-history-result">{result}</span>
+        {completedItems != null &&
+          (completedItems > 1 || status === "partial_success") && (
+            <span>{t("transfers.completed", { count: completedItems })}</span>
+          )}
+      </div>
+      {(transferred != null || durationMs != null) && (
+        <div
+          className="transfer-detail-row transfer-metrics"
+          data-slot="transfer-history-stats"
+        >
+          {transferred != null && <span>{formatBytes(transferred)}</span>}
+          {durationMs != null && (
+            <span>
+              {t("transfers.elapsed", {
+                time:
+                  durationMs < 1000
+                    ? t("transfers.lessThanSecond")
+                    : formatTransferDuration(Math.floor(durationMs / 1000)),
+              })}
+            </span>
+          )}
+          {average != null && (
+            <span>
+              {t("transfers.average", { rate: formatBytes(average) })}
+            </span>
+          )}
+        </div>
+      )}
+    </article>
   );
 }
 
-/** 计算任务进度；总字节未知时回退到项目数。 */
-function resolveProgress(progress: SftpProgress) {
-  if (progress.total && progress.total > 0) {
-    return {
-      percent: Math.min(100, (progress.transferred / progress.total) * 100),
-      determinate: true,
-    };
-  }
-  if (progress.totalItems && progress.totalItems > 0) {
-    return {
-      percent: Math.min(
-        100,
-        (progress.completedItems / progress.totalItems) * 100,
-      ),
-      determinate: true,
-    };
-  }
-  return { percent: 30, determinate: false };
-}
-
-/** 单个运行任务卡片。 */
+/** 等待项复用同一张卡片和取消操作，获得执行许可后再显示速度。 */
 function TransferTaskCard({
   task,
   onCancel,
@@ -68,12 +125,19 @@ function TransferTaskCard({
 }) {
   const { progress, sessionLabel, startedAt } = task;
   const [isCancelling, setIsCancelling] = useState(false);
-  const progressMeta = resolveProgress(progress);
+  const { percent, remainingSeconds } = resolveTransferProgress(progress);
+  const { scanning, bytesPerSecond } = progress;
+  const queued = progress.status === "queued";
+  const progressText = scanning
+    ? t("transfers.scanning")
+    : t("log.transferRunning");
   const progressLabel =
     progress.op === "upload" ? t("log.upload") : t("log.download");
   const progressTitle =
-    progress.totalItems && progress.totalItems > 1
-      ? t("log.transferItems", { count: progress.totalItems })
+    progress.kind === "batch"
+      ? scanning || queued
+        ? t("transfers.batch")
+        : t("log.transferItems", { count: progress.totalItems ?? 0 })
       : progress.displayName || progress.path;
   const currentItemName =
     progress.kind !== "file" ? (progress.currentItemName ?? "") : "";
@@ -97,6 +161,7 @@ function TransferTaskCard({
     <article
       className="transfer-task"
       data-slot="transfer-task"
+      data-state={progress.status}
       data-session-id={progress.sessionId}
       data-transfer-id={progress.transferId}
     >
@@ -142,52 +207,94 @@ function TransferTaskCard({
         </strong>
       </div>
 
-      <div
-        className={`transfer-progress ${progressMeta.determinate ? "" : "indeterminate"}`.trim()}
-        role="progressbar"
-        aria-label={`${sessionLabel} ${progressLabel} ${progressTitle}`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={
-          progressMeta.determinate
-            ? Math.round(progressMeta.percent)
-            : undefined
-        }
-        aria-valuetext={
-          progressMeta.determinate ? undefined : t("log.transferRunning")
-        }
-      >
-        <span style={{ width: `${progressMeta.percent}%` }} />
-      </div>
-
-      <div className="transfer-detail-row">
-        <span>
-          {t("log.transferItemsProgress", {
-            completed: progress.completedItems,
-            total: progress.totalItems ?? "?",
-          })}
-        </span>
-        <span>
-          {formatBytes(progress.transferred)} /{" "}
-          {progress.total ? formatBytes(progress.total) : t("log.unknownSize")}
-        </span>
-      </div>
-
-      {!!currentItemName && (
-        <div className="transfer-detail-row">
-          <span>{t("log.transferCurrentItem")}</span>
-          <span className="transfer-detail-value" title={currentItemName}>
-            {currentItemName}
-          </span>
+      {queued ? (
+        <div className="transfer-queued" data-slot="transfer-queued">
+          {t("transfers.queued")}
         </div>
-      )}
-      {!!targetName && (
-        <div className="transfer-detail-row">
-          <span>{t("log.transferTargetName")}</span>
-          <span className="transfer-detail-value" title={targetName}>
-            {targetName}
-          </span>
-        </div>
+      ) : (
+        <>
+          <div className="transfer-progress-row">
+            <div
+              className={
+                percent === null
+                  ? "transfer-progress indeterminate"
+                  : "transfer-progress"
+              }
+              data-slot="transfer-progress"
+              role="progressbar"
+              aria-label={`${sessionLabel} ${progressLabel} ${progressTitle}`}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percent === null ? undefined : Math.floor(percent)}
+              aria-valuetext={percent === null ? progressText : undefined}
+            >
+              <span
+                style={percent === null ? undefined : { width: `${percent}%` }}
+              />
+            </div>
+            {percent !== null && (
+              <span aria-hidden="true">{Math.floor(percent)}%</span>
+            )}
+          </div>
+
+          <div className="transfer-detail-row transfer-metrics" aria-live="off">
+            <strong data-slot="transfer-speed" title={t("transfers.speed")}>
+              {bytesPerSecond == null
+                ? "--"
+                : `${formatBytes(bytesPerSecond)}/s`}
+            </strong>
+            <span data-slot="transfer-bytes">
+              {formatBytes(progress.transferred)}
+              {!scanning && (
+                <>
+                  {" "}
+                  /{" "}
+                  {progress.total != null
+                    ? formatBytes(progress.total)
+                    : t("log.unknownSize")}
+                </>
+              )}
+            </span>
+          </div>
+          <div className="transfer-detail-row transfer-metrics" aria-live="off">
+            {scanning ? (
+              <span data-slot="transfer-scanning">{progressText}</span>
+            ) : (
+              remainingSeconds !== null && (
+                <span data-slot="transfer-eta">
+                  {t("transfers.remaining", {
+                    time: formatTransferDuration(remainingSeconds),
+                  })}
+                </span>
+              )
+            )}
+            <span data-slot="transfer-items">
+              {scanning
+                ? t("transfers.completed", { count: progress.completedItems })
+                : t("log.transferItemsProgress", {
+                    completed: progress.completedItems,
+                    total: progress.totalItems ?? "?",
+                  })}
+            </span>
+          </div>
+
+          {!!currentItemName && (
+            <div className="transfer-detail-row">
+              <span>{t("log.transferCurrentItem")}</span>
+              <span className="transfer-detail-value" title={currentItemName}>
+                {currentItemName}
+              </span>
+            </div>
+          )}
+          {!!targetName && (
+            <div className="transfer-detail-row">
+              <span>{t("log.transferTargetName")}</span>
+              <span className="transfer-detail-value" title={targetName}>
+                {targetName}
+              </span>
+            </div>
+          )}
+        </>
       )}
     </article>
   );
@@ -201,8 +308,8 @@ export default function TransfersWidget({
   locale,
   t,
 }: TransfersWidgetProps) {
-  const formatLogTime = (timestamp: number) =>
-    formatTime(timestamp / 1000, locale);
+  const { upload, download, queued } = summarizeTransfers(tasks);
+  const running = upload.count + download.count;
 
   return (
     <div className="transfer-widget" data-ui="transfers-widget">
@@ -214,9 +321,18 @@ export default function TransfersWidget({
         <div className="transfer-section-header">
           <span>{t("transfers.active")}</span>
           <strong>
-            {tasks.length
-              ? t("transfers.runningCount", { count: tasks.length })
-              : t("log.idle")}
+            {!tasks.length
+              ? t("log.idle")
+              : [
+                  running > 0
+                    ? t("transfers.runningCount", { count: running })
+                    : null,
+                  queued > 0
+                    ? t("transfers.queuedCount", { count: queued })
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
           </strong>
         </div>
         {tasks.length ? (
@@ -245,22 +361,13 @@ export default function TransfersWidget({
         <section className="transfer-section" data-slot="transfer-history">
           <div className="transfer-history-header">{t("log.history")}</div>
           <div className="transfer-history-list">
-            {history.map(({ event, sessionLabel }) => (
-              <div
-                key={event.id}
-                className={`transfer-history-item ${event.level}`}
-                data-slot="transfer-history-item"
-              >
-                <span className="transfer-history-time">
-                  {formatLogTime(event.timestamp)}
-                </span>
-                <span className="transfer-history-session" title={sessionLabel}>
-                  {sessionLabel}
-                </span>
-                <span className="transfer-history-message">
-                  {t(event.titleKey, normalizeEventVars(event))}
-                </span>
-              </div>
+            {history.map((item) => (
+              <TransferHistoryRow
+                key={item.id}
+                item={item}
+                locale={locale}
+                t={t}
+              />
             ))}
           </div>
         </section>

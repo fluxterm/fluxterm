@@ -3,7 +3,7 @@ const REMOTE_EDIT_NOT_FOUND_CODE: &str = "remote_edit_not_found";
 
 use std::time::Instant;
 
-use fluxterm_engine::SftpEntry;
+use fluxterm_engine::{SftpEntry, SftpTransferStatus};
 use fluxterm_logging::{duration, log_line};
 use serde::Deserialize;
 use tauri::{AppHandle, State};
@@ -145,20 +145,29 @@ pub async fn remote_edit_confirm_upload(
     };
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let remote_before_upload = engine.sftp_stat(&session_id, &remote_path)?;
-        if remote_before_upload.mtime != remote_mtime || remote_before_upload.size != remote_size {
-            return Err(fluxterm_engine::EngineError::new(
-                "remote_edit_conflict",
-                "The remote file changed and local modifications were not uploaded",
-            )
-            .with_message_key("sftp.remoteEdit.remoteChanged"));
+        let progress = engine.sftp_upload_checked(
+            &session_id,
+            &local_path,
+            &remote_path,
+            Some(fluxterm_engine::SftpTargetVersion {
+                mtime: remote_mtime,
+                size: remote_size,
+            }),
+        )?;
+        match progress.status {
+            SftpTransferStatus::Success => {}
+            SftpTransferStatus::Cancelled => return Ok(None),
+            _ => {
+                return Err(fluxterm_engine::EngineError::new(
+                    fluxterm_engine::sftp::SFTP_UPLOAD_FAILED_CODE,
+                    "Remote edit upload did not complete",
+                ));
+            }
         }
-
-        engine.sftp_upload(&session_id, &local_path, &remote_path)?;
         let remote_after_upload = engine.sftp_stat(&session_id, &remote_path)?;
         let local_snapshot =
             crate::remote_edit::read_local_file_snapshot(std::path::Path::new(&local_path))?;
-        Ok((remote_after_upload, local_snapshot))
+        Ok(Some((remote_after_upload, local_snapshot)))
     })
     .await
     .map_err(|err| {
@@ -170,7 +179,14 @@ pub async fn remote_edit_confirm_upload(
     })?;
 
     match result {
-        Ok((remote_after_upload, local_snapshot)) => {
+        Ok(None) => {
+            let mut guard = instance.lock().await;
+            guard.mark_upload_cancelled();
+            log_line!(Info, "editor", "Remote edit upload cancelled");
+            emit_remote_edit_update(&app, &guard.snapshot);
+            Ok(guard.snapshot.clone())
+        }
+        Ok(Some((remote_after_upload, local_snapshot))) => {
             let snapshot = {
                 let mut guard = instance.lock().await;
                 guard.baseline = local_snapshot;

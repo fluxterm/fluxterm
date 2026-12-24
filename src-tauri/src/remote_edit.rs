@@ -45,6 +45,8 @@ pub enum RemoteEditStatus {
     Synced,
     PendingConfirm,
     Uploading,
+    /// 用户中途取消回传，本地副本尚未同步。
+    UploadCancelled,
     SyncFailed,
 }
 
@@ -120,6 +122,14 @@ pub(crate) struct RemoteEditInstance {
     pub(crate) session_host: String,
     pub(crate) session_username: String,
     pub(crate) session_port: u16,
+}
+
+impl RemoteEditInstance {
+    /// 取消只忽略本次待回传内容，保留上次成功同步的基准和时间。
+    pub(crate) fn mark_upload_cancelled(&mut self) {
+        self.ignored_content_hash = self.pending_snapshot.take().map(|item| item.content_hash);
+        self.snapshot.status = RemoteEditStatus::UploadCancelled;
+    }
 }
 
 #[derive(Default)]
@@ -809,6 +819,23 @@ pub(crate) fn remote_edit_prepare_open(
     let index = load_remote_edit_index(app)?;
     let index_entry = index.entries.get(&instance_id).cloned();
 
+    // 等待中的下载也可以取消，此时不得打开旧副本或更新同步基准。
+    let download = || {
+        let result = engine.sftp_download(
+            session_id,
+            &remote_entry.path,
+            local_path.to_string_lossy().as_ref(),
+        )?;
+        if matches!(
+            result.status,
+            fluxterm_engine::SftpTransferStatus::Cancelled
+        ) {
+            return Err(fluxterm_engine::sftp::transfer_cancelled_error()
+                .with_message_key("log.transferCancelled"));
+        }
+        Ok((now_epoch_millis(), read_local_file_snapshot(&local_path)?))
+    };
+
     let (downloaded_at, baseline) = if local_exists {
         let existing_index_entry = index_entry.ok_or_else(|| {
             EngineError::new(
@@ -835,23 +862,13 @@ pub(crate) fn remote_edit_prepare_open(
                 existing_index_entry.baseline,
             )
         } else {
-            engine.sftp_download(
-                session_id,
-                &remote_entry.path,
-                local_path.to_string_lossy().as_ref(),
-            )?;
-            (now_epoch_millis(), read_local_file_snapshot(&local_path)?)
+            download()?
         }
     } else {
         if index_entry.is_some() {
             remove_remote_edit_index_entry(app, &instance_id)?;
         }
-        engine.sftp_download(
-            session_id,
-            &remote_entry.path,
-            local_path.to_string_lossy().as_ref(),
-        )?;
-        (now_epoch_millis(), read_local_file_snapshot(&local_path)?)
+        download()?
     };
 
     let track_changes = is_remote_entry_editable_text(&remote_entry);
@@ -1005,4 +1022,55 @@ pub(crate) async fn spawn_remote_edit_monitor(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 取消时保留旧基准，使新内容仍可触发变更检测，且本次内容不会立即自动重传。
+    #[test]
+    fn cancelled_upload_preserves_last_synced_version() {
+        let baseline = RemoteFileSnapshot {
+            mtime_ms: 10,
+            size: 12,
+            content_hash: "original".into(),
+        };
+        let mut instance = RemoteEditInstance {
+            snapshot: RemoteEditSnapshot {
+                instance_id: "edit".into(),
+                session_id: "session".into(),
+                remote_path: "/test".into(),
+                local_path: "test".into(),
+                file_name: "test".into(),
+                downloaded_at: 10,
+                remote_mtime: Some(10),
+                remote_size: Some(12),
+                track_changes: true,
+                status: RemoteEditStatus::Uploading,
+                last_synced_at: 10,
+                last_error_code: None,
+                last_error: None,
+            },
+            baseline,
+            pending_snapshot: Some(RemoteFileSnapshot {
+                mtime_ms: 20,
+                size: 24,
+                content_hash: "modified".into(),
+            }),
+            ignored_content_hash: None,
+            stop_tx: watch::channel(false).0,
+            session_host: "example.test".into(),
+            session_username: "test".into(),
+            session_port: 22,
+        };
+
+        instance.mark_upload_cancelled();
+        assert_eq!(instance.snapshot.status, RemoteEditStatus::UploadCancelled);
+        assert_eq!(instance.snapshot.last_synced_at, 10);
+        assert_eq!(instance.snapshot.remote_size, Some(12));
+        assert_eq!(instance.baseline.content_hash, "original");
+        assert_eq!(instance.ignored_content_hash.as_deref(), Some("modified"));
+        assert!(instance.pending_snapshot.is_none());
+    }
 }

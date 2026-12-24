@@ -26,6 +26,7 @@
 }
 
 .transfer-section-header strong {
+  text-align: right;
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -46,6 +47,15 @@
   border: 1px solid var(--border-soft);
   border-radius: 10px;
   background: var(--transfer-card-bg);
+}
+
+.transfer-queued {
+  color: var(--text-quiet);
+  font-size: 12px;
+}
+
+.transfer-task[data-state="queued"] {
+  border-style: dashed;
 }
 
 .transfer-task-header,
@@ -147,7 +157,18 @@
   font-weight: 600;
 }
 
+.transfer-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-soft);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .transfer-progress {
+  flex: 1;
+  overflow: hidden;
   height: 6px;
   overflow: hidden;
   border-radius: 999px;
@@ -163,7 +184,29 @@
 }
 
 .transfer-progress.indeterminate span {
-  opacity: 0.75;
+  width: 35%;
+  animation: transfer-scan 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes transfer-scan {
+  to {
+    transform: translateX(185%);
+  }
+}
+
+.transfer-metrics {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.transfer-metrics strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.transfer-metrics span:last-child {
+  margin-left: auto;
 }
 
 .transfer-detail-row {
@@ -192,16 +235,28 @@
 }
 
 .transfer-history-item {
-  display: grid;
-  grid-template-columns: max-content minmax(72px, 0.45fr) minmax(0, 1fr);
-  gap: 8px;
-  align-items: center;
-  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 8px 10px;
   border: 1px solid var(--border-soft);
   border-radius: 10px;
   background: var(--transfer-card-bg);
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.transfer-history-item.success .transfer-history-result {
+  color: var(--success);
+}
+
+.transfer-history-item.error .transfer-history-result {
+  color: var(--danger);
+}
+
+.transfer-history-item [data-slot="transfer-history-stats"] {
+  color: var(--text-quiet);
 }
 
 .transfer-history-item.success {
@@ -229,18 +284,15 @@
   .transfer-task-owner {
     flex-wrap: wrap;
   }
-
-  .transfer-history-item {
-    grid-template-columns: max-content minmax(0, 1fr);
-  }
-
-  .transfer-history-message {
-    grid-column: 1 / -1;
-    text-align: left;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .transfer-progress.indeterminate span {
+    width: 100%;
+    opacity: 0.45;
+    animation: none;
+  }
+
   .transfer-progress span,
   .transfer-cancel-spinner {
     transition: none;

@@ -8,6 +8,10 @@
 //!
 //! 传输终态统一由会话层合并任务结果与进度后记录。此处只记录内部阶段与独立文件操作，
 //! 不输出路径和文件名。
+pub(crate) mod progress;
+mod upload;
+use upload::upload_local_file_to_remote;
+
 const SFTP_DOWNLOAD_FAILED_CODE: &str = "sftp_download_failed";
 const SFTP_INIT_TIMEOUT_CODE: &str = "sftp_init_timeout";
 const SFTP_INIT_FAILED_CODE: &str = "sftp_init_failed";
@@ -16,7 +20,8 @@ const SFTP_MKDIR_FAILED_CODE: &str = "sftp_mkdir_failed";
 const SFTP_REMOVE_FAILED_CODE: &str = "sftp_remove_failed";
 const SFTP_STAT_FAILED_CODE: &str = "sftp_stat_failed";
 const SFTP_TRANSFER_FAILED_CODE: &str = "sftp_transfer_failed";
-const SFTP_UPLOAD_FAILED_CODE: &str = "sftp_upload_failed";
+/// 上传未成功完成时，供引擎和远端编辑命令统一报告错误。
+pub const SFTP_UPLOAD_FAILED_CODE: &str = "sftp_upload_failed";
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use russh::client;
@@ -31,7 +36,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, timeout};
@@ -73,6 +78,7 @@ struct TransferProgressContext<'a> {
 /// SFTP 原始会话能力限制。
 #[derive(Clone, Copy, Default)]
 struct RawSftpLimits {
+    posix_rename: bool,
     read_limit: Option<u64>,
     write_limit: Option<u64>,
 }
@@ -147,6 +153,7 @@ struct DownloadReadFollowUp {
 #[derive(Clone)]
 struct PipelineProgressState {
     transferred: u64,
+    scanning: bool,
     total_bytes: Option<u64>,
     completed_items: u64,
     total_items: u64,
@@ -206,7 +213,7 @@ pub(crate) fn next_transfer_id() -> String {
 }
 
 /// 构造统一的“用户主动取消”错误。
-fn transfer_cancelled_error() -> EngineError {
+pub fn transfer_cancelled_error() -> EngineError {
     EngineError::new("sftp_transfer_cancelled", "Transfer cancelled")
 }
 
@@ -377,6 +384,7 @@ pub(crate) async fn sftp_upload(
     identity: SftpTransferIdentity<'_>,
     local_path: &str,
     remote_path: &str,
+    expected: Option<crate::SftpTargetVersion>,
     cancel_flag: &AtomicBool,
     on_event: &EventCallback,
 ) -> Result<(), EngineError> {
@@ -384,18 +392,14 @@ pub(crate) async fn sftp_upload(
         session_id,
         transfer_id,
     } = identity;
-    let display_name = file_name_from_path(local_path);
+    let display_name = Path::new(local_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(local_path)
+        .to_owned();
     let item_label = items_label(Some(1));
     let (sftp, limits) = open_raw_sftp(session).await?;
-    let mut local = tokio::fs::File::open(local_path).await.map_err(|err| {
-        EngineError::with_detail(
-            SFTP_UPLOAD_FAILED_CODE,
-            "Failed to read the local file",
-            err.to_string(),
-        )
-    })?;
-    let metadata = local.metadata().await.ok();
-    let total = metadata.map(|m| m.len());
+    let total = tokio::fs::metadata(local_path).await.ok().map(|m| m.len());
     let target_name = file_name_from_path(remote_path);
     let progress_context = TransferProgressContext {
         session_id,
@@ -414,135 +418,28 @@ pub(crate) async fn sftp_upload(
         status: SftpTransferStatus::Running,
     };
     emit_transfer_progress(on_event, progress_context, 0);
-    log_line!(Debug, "sftp", "Starting upload");
-    let handle = sftp
-        .open(
-            remote_path.to_string(),
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-            FileAttributes::empty(),
-        )
-        .await
-        .map_err(|err| {
-            EngineError::with_detail(
-                SFTP_UPLOAD_FAILED_CODE,
-                "Failed to create the remote file",
-                err.to_string(),
-            )
-        })?;
-    let handle_id = handle.handle.clone();
-    let chunk_size = upload_chunk_size(limits.write_limit);
-    let mut buf = vec![0u8; chunk_size];
-    let mut offset = 0u64;
-    let mut transferred = 0u64;
-    let mut in_flight: JoinSet<Result<usize, EngineError>> = JoinSet::new();
-    let max_in_flight = UPLOAD_WRITE_WINDOW;
-
-    loop {
-        if is_transfer_cancelled(cancel_flag) {
-            in_flight.abort_all();
-            let _ = sftp.close(handle_id.clone()).await;
-            let _ = sftp.close_session();
-            emit_cancelled_progress(on_event, progress_context, transferred);
-            return Ok(());
-        }
-        let n = local.read(&mut buf).await.map_err(|err| {
-            EngineError::with_detail(
-                SFTP_TRANSFER_FAILED_CODE,
-                "Failed to read file data",
-                err.to_string(),
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        while in_flight.len() >= max_in_flight {
-            if let Some(result) = in_flight.join_next().await {
-                match result {
-                    Ok(Ok(len)) => {
-                        transferred += len as u64;
-                        emit_transfer_progress(on_event, progress_context, transferred);
-                    }
-                    Ok(Err(err)) => {
-                        in_flight.abort_all();
-                        let _ = sftp.close(handle_id.clone()).await;
-                        let _ = sftp.close_session();
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        let err = EngineError::with_detail(
-                            SFTP_TRANSFER_FAILED_CODE,
-                            "Failed to write file data",
-                            err.to_string(),
-                        );
-                        in_flight.abort_all();
-                        let _ = sftp.close(handle_id.clone()).await;
-                        let _ = sftp.close_session();
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        let data = buf[..n].to_vec();
-        let session = sftp.clone();
-        let handle = handle_id.clone();
-        let write_offset = offset;
-        in_flight.spawn(async move {
-            session
-                .write(handle, write_offset, data)
-                .await
-                .map(|_| n)
-                .map_err(|err| {
-                    EngineError::with_detail(
-                        SFTP_TRANSFER_FAILED_CODE,
-                        "Failed to write file data",
-                        err.to_string(),
-                    )
-                })
-        });
-        offset += n as u64;
-    }
-
-    while let Some(result) = in_flight.join_next().await {
-        if is_transfer_cancelled(cancel_flag) {
-            in_flight.abort_all();
-            let _ = sftp.close(handle_id.clone()).await;
-            let _ = sftp.close_session();
-            emit_cancelled_progress(on_event, progress_context, transferred);
-            return Ok(());
-        }
-        match result {
-            Ok(Ok(len)) => {
-                transferred += len as u64;
-                emit_transfer_progress(on_event, progress_context, transferred);
-            }
-            Ok(Err(err)) => {
-                in_flight.abort_all();
-                let _ = sftp.close(handle_id.clone()).await;
-                let _ = sftp.close_session();
-                return Err(err);
-            }
-            Err(err) => {
-                let err = EngineError::with_detail(
-                    SFTP_TRANSFER_FAILED_CODE,
-                    "Failed to write file data",
-                    err.to_string(),
-                );
-                in_flight.abort_all();
-                let _ = sftp.close(handle_id.clone()).await;
-                let _ = sftp.close_session();
-                return Err(err);
-            }
-        }
-    }
-
-    sftp.close(handle_id).await.map_err(|err| {
-        EngineError::with_detail(
-            SFTP_UPLOAD_FAILED_CODE,
-            "Failed to close the remote file",
-            err.to_string(),
-        )
-    })?;
+    let mut transferred = 0;
+    let result = upload_local_file_to_remote(
+        &sftp,
+        limits,
+        Path::new(local_path),
+        remote_path,
+        expected,
+        cancel_flag,
+        |bytes| {
+            transferred = bytes;
+            emit_transfer_progress(on_event, progress_context, bytes);
+        },
+    )
+    .await;
     let _ = sftp.close_session();
+    if let Err(error) = result {
+        if error.code == "sftp_transfer_cancelled" {
+            emit_cancelled_progress(on_event, progress_context, transferred);
+            return Ok(());
+        }
+        return Err(error);
+    }
     emit_transfer_progress(
         on_event,
         TransferProgressContext {
@@ -625,6 +522,7 @@ pub(crate) async fn sftp_upload_paths(
 
     let state = Arc::new(Mutex::new(PipelineProgressState {
         transferred: 0,
+        scanning: !matches!(upload_kind, UploadJobKind::File),
         total_bytes: Some(0),
         completed_items: 0,
         total_items: 0,
@@ -641,14 +539,17 @@ pub(crate) async fn sftp_upload_paths(
         target_name: None,
         on_event: Arc::clone(on_event),
     };
-    emit_pipeline_progress(
-        &emit_context,
-        &state
-            .lock()
-            .expect("pipeline progress mutex poisoned")
-            .clone(),
-        None,
-    );
+    // 单文件在读取元数据后立即上报第一条进度，避免短暂显示 0 / 0。
+    if !matches!(upload_kind, UploadJobKind::File) {
+        emit_pipeline_progress(
+            &emit_context,
+            &state
+                .lock()
+                .expect("pipeline progress mutex poisoned")
+                .clone(),
+            None,
+        );
+    }
     log_line!(Debug, "sftp", "Starting batch upload");
 
     let (task_tx, task_rx) = mpsc::channel::<UploadPipelineTask>(TASK_QUEUE_CAPACITY);
@@ -696,6 +597,7 @@ pub(crate) async fn sftp_upload_paths(
                 pipeline_discover_failed_item(&state, &emit_context);
             }
         }
+        finish_pipeline_scan(&state, &emit_context, cancel_flag);
         drop(task_tx);
     };
     let consume = async {
@@ -714,15 +616,18 @@ pub(crate) async fn sftp_upload_paths(
     };
     let (_, worker_failed) = tokio::join!(scan, consume);
 
-    if is_transfer_cancelled(cancel_flag) {
-        finalize_pipeline_state(&state, &emit_context, SftpTransferStatus::Cancelled);
-        return Ok(());
-    }
-
     let current = state
         .lock()
         .expect("pipeline progress mutex poisoned")
         .clone();
+    if is_transfer_cancelled(cancel_flag)
+        && (current.scanning
+            || current.total_items == 0
+            || current.completed_items < current.total_items)
+    {
+        finalize_pipeline_state(&state, &emit_context, SftpTransferStatus::Cancelled);
+        return Ok(());
+    }
     let final_status = if worker_failed {
         if current.completed_items > 0 {
             SftpTransferStatus::PartialSuccess
@@ -745,141 +650,6 @@ pub(crate) async fn sftp_upload_paths(
             "Upload paths task failed",
         )),
     }
-}
-
-/// 将单个本地文件上传到远端，并把文件级进度回调给上层聚合任务。
-async fn upload_local_file_to_remote(
-    sftp: &Arc<RawSftpSession>,
-    write_limit: Option<u64>,
-    local_path: &Path,
-    remote_path: &str,
-    cancel_flag: &AtomicBool,
-    mut on_progress: impl FnMut(u64),
-) -> Result<u64, EngineError> {
-    let mut local = tokio::fs::File::open(local_path).await.map_err(|err| {
-        EngineError::with_detail(
-            SFTP_UPLOAD_FAILED_CODE,
-            "Failed to read the local file",
-            err.to_string(),
-        )
-    })?;
-    let handle = sftp
-        .open(
-            remote_path.to_string(),
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-            FileAttributes::empty(),
-        )
-        .await
-        .map_err(|err| {
-            EngineError::with_detail(
-                SFTP_UPLOAD_FAILED_CODE,
-                "Failed to create the remote file",
-                err.to_string(),
-            )
-        })?;
-    let handle_id = handle.handle.clone();
-    let chunk_size = upload_chunk_size(write_limit);
-    let mut buf = vec![0u8; chunk_size];
-    let mut offset = 0u64;
-    let mut transferred = 0u64;
-    let mut in_flight: JoinSet<Result<usize, EngineError>> = JoinSet::new();
-    let max_in_flight = UPLOAD_WRITE_WINDOW;
-
-    loop {
-        if is_transfer_cancelled(cancel_flag) {
-            in_flight.abort_all();
-            let _ = sftp.close(handle_id.clone()).await;
-            return Err(transfer_cancelled_error());
-        }
-        let n = local.read(&mut buf).await.map_err(|err| {
-            EngineError::with_detail(
-                SFTP_TRANSFER_FAILED_CODE,
-                "Failed to read file data",
-                err.to_string(),
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        while in_flight.len() >= max_in_flight {
-            match in_flight.join_next().await {
-                Some(Ok(Ok(len))) => {
-                    transferred += len as u64;
-                    on_progress(transferred);
-                }
-                Some(Ok(Err(err))) => {
-                    in_flight.abort_all();
-                    let _ = sftp.close(handle_id.clone()).await;
-                    return Err(err);
-                }
-                Some(Err(err)) => {
-                    in_flight.abort_all();
-                    let _ = sftp.close(handle_id.clone()).await;
-                    return Err(EngineError::with_detail(
-                        SFTP_TRANSFER_FAILED_CODE,
-                        "Failed to write file data",
-                        err.to_string(),
-                    ));
-                }
-                None => break,
-            }
-        }
-        let data = buf[..n].to_vec();
-        let session = Arc::clone(sftp);
-        let handle = handle_id.clone();
-        let write_offset = offset;
-        in_flight.spawn(async move {
-            session
-                .write(handle, write_offset, data)
-                .await
-                .map(|_| n)
-                .map_err(|err| {
-                    EngineError::with_detail(
-                        SFTP_TRANSFER_FAILED_CODE,
-                        "Failed to write file data",
-                        err.to_string(),
-                    )
-                })
-        });
-        offset += n as u64;
-    }
-
-    while let Some(result) = in_flight.join_next().await {
-        if is_transfer_cancelled(cancel_flag) {
-            in_flight.abort_all();
-            let _ = sftp.close(handle_id.clone()).await;
-            return Err(transfer_cancelled_error());
-        }
-        match result {
-            Ok(Ok(len)) => {
-                transferred += len as u64;
-                on_progress(transferred);
-            }
-            Ok(Err(err)) => {
-                in_flight.abort_all();
-                let _ = sftp.close(handle_id.clone()).await;
-                return Err(err);
-            }
-            Err(err) => {
-                in_flight.abort_all();
-                let _ = sftp.close(handle_id.clone()).await;
-                return Err(EngineError::with_detail(
-                    SFTP_TRANSFER_FAILED_CODE,
-                    "Failed to write file data",
-                    err.to_string(),
-                ));
-            }
-        }
-    }
-
-    sftp.close(handle_id).await.map_err(|err| {
-        EngineError::with_detail(
-            SFTP_UPLOAD_FAILED_CODE,
-            "Failed to close the remote file",
-            err.to_string(),
-        )
-    })?;
-    Ok(transferred)
 }
 
 /// 基于 Raw SFTP 会话确保远端目录存在；已存在视为成功。
@@ -1249,9 +1019,10 @@ async fn upload_pipeline_worker(
                 let mut last_transferred = 0u64;
                 match upload_local_file_to_remote(
                     &raw_sftp,
-                    limits.write_limit,
+                    limits,
                     &local_path,
                     &remote_path,
+                    None,
                     cancel_flag,
                     |file_transferred| {
                         pipeline_update_file_progress(
@@ -1515,9 +1286,7 @@ pub(crate) async fn sftp_download(
 
 /// 递归下载远端目录到本地目录。
 ///
-/// 流程分为两阶段：
-/// 1. 预扫描远端目录树，统计文件项与总字节数。
-/// 2. 在本地创建同名根目录后，顺序创建子目录并顺序下载文件。
+/// 扫描远端目录的同时由多个工作协程下载文件，扫描结束后才确定总量。
 ///
 /// 第一版默认允许部分成功：
 /// - 某个目录或文件失败时继续后续项
@@ -1539,6 +1308,7 @@ pub(crate) async fn sftp_download_dir(
     let root_path = resolve_available_local_path(&Path::new(local_dir).join(&root_name)).await?;
     let state = Arc::new(Mutex::new(PipelineProgressState {
         transferred: 0,
+        scanning: true,
         total_bytes: Some(0),
         completed_items: 0,
         total_items: 0,
@@ -1615,6 +1385,7 @@ pub(crate) async fn sftp_download_dir(
             );
             pipeline_discover_failed_item(&state, &emit_context);
         }
+        finish_pipeline_scan(&state, &emit_context, cancel_flag);
         drop(task_tx);
     };
     let consume = async {
@@ -2071,6 +1842,9 @@ fn emit_transfer_progress(
         target_name: context.target_name.map(|value| value.to_string()),
         current_item_name: context.current_item_name.map(|value| value.to_string()),
         transferred,
+        bytes_per_second: None,
+        duration_ms: None,
+        scanning: false,
         total: context.total,
         completed_items: context.completed_items,
         total_items: context.total_items,
@@ -2096,6 +1870,9 @@ fn emit_pipeline_progress(
         target_name: context.target_name.clone(),
         current_item_name: current_item_name.map(|value| value.to_string()),
         transferred: state.transferred,
+        bytes_per_second: None,
+        duration_ms: None,
+        scanning: state.scanning,
         total: state.total_bytes,
         completed_items: state.completed_items,
         total_items: Some(state.total_items),
@@ -2117,6 +1894,17 @@ fn update_pipeline_state(
         guard.clone()
     };
     emit_pipeline_progress(context, &snapshot, current_item_name);
+}
+
+/// 扫描完成后允许展示确定进度，取消时不将部分扫描结果当成最终总量。
+fn finish_pipeline_scan(
+    state: &Arc<Mutex<PipelineProgressState>>,
+    context: &PipelineEmitContext,
+    cancel_flag: &AtomicBool,
+) {
+    if !is_transfer_cancelled(cancel_flag) && !matches!(context.kind, SftpTransferKind::File) {
+        update_pipeline_state(state, context, None, |inner| inner.scanning = false);
+    }
 }
 
 /// 记录新发现的传输项（扫描阶段）。
@@ -2194,7 +1982,10 @@ fn finalize_pipeline_state(
     context: &PipelineEmitContext,
     status: SftpTransferStatus,
 ) {
-    update_pipeline_state(state, context, None, |inner| inner.status = status);
+    update_pipeline_state(state, context, None, |inner| {
+        inner.scanning = false;
+        inner.status = status;
+    });
 }
 
 fn relative_path_to_local_path(relative_path: &str) -> PathBuf {
@@ -2414,7 +2205,13 @@ async fn open_raw_sftp(
             err.to_string(),
         )
     })?;
-    let mut limits_snapshot = RawSftpLimits::default();
+    let mut limits_snapshot = RawSftpLimits {
+        posix_rename: version
+            .extensions
+            .get(upload::POSIX_RENAME)
+            .is_some_and(|version| version == "1"),
+        ..Default::default()
+    };
     if version
         .extensions
         .get(extensions::LIMITS)
@@ -2490,6 +2287,7 @@ mod tests {
         };
         let state = Arc::new(Mutex::new(PipelineProgressState {
             transferred: 0,
+            scanning: true,
             total_bytes: Some(0),
             completed_items: 0,
             total_items: 0,
@@ -2754,6 +2552,7 @@ mod tests {
         };
         let state = Arc::new(Mutex::new(PipelineProgressState {
             transferred: 0,
+            scanning: false,
             total_bytes: Some(100),
             completed_items: 0,
             total_items: 2,
@@ -2795,6 +2594,7 @@ mod tests {
         };
         let state = PipelineProgressState {
             transferred: 0,
+            scanning: true,
             total_bytes: Some(0),
             completed_items: 0,
             total_items: 0,
@@ -2803,12 +2603,21 @@ mod tests {
         };
 
         emit_pipeline_progress(&context, &state, None);
+        let state = Arc::new(Mutex::new(state));
+        super::finish_pipeline_scan(&state, &context, &std::sync::atomic::AtomicBool::new(false));
 
         let events = events.lock().expect("events lock");
-        let Some(EngineEvent::SftpProgress(progress)) = events.last() else {
+        let [
+            EngineEvent::SftpProgress(progress),
+            EngineEvent::SftpProgress(scanned),
+        ] = events.as_slice()
+        else {
             panic!("expected sftp progress event");
         };
         assert_eq!(progress.total_items, Some(0));
+        assert!(progress.scanning);
+        assert!(!scanned.scanning);
+        assert_eq!(scanned.total_items, Some(0));
         assert_eq!(progress.completed_items, 0);
         assert_eq!(progress.item_label, "0 items");
     }

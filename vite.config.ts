@@ -68,6 +68,12 @@ export default defineConfig(() => ({
         codeSplitting: {
           groups: [
             {
+              // 主窗口、状态栏和传输浮窗共用的任务状态与历史处理。
+              name: "sftp-transfer",
+              test: /src[\\/]features[\\/]sftp[\\/]core[\\/]transfer(State|History)\.ts$/,
+              priority: 10,
+            },
+            {
               name: "vendor-react",
               test: /node_modules[\\/](react|react-dom)(?:[\\/]|$)/,
               priority: 30,

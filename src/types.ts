@@ -214,6 +214,7 @@ export type RemoteEditStatus =
   | "synced"
   | "pending_confirm"
   | "uploading"
+  | "upload_cancelled"
   | "sync_failed";
 
 /** 远端编辑实例快照。 */
@@ -236,6 +237,7 @@ export type RemoteEditSnapshot = {
 /** SFTP 传输进度。 */
 export type SftpTransferKind = "file" | "directory" | "batch";
 export type SftpTransferStatus =
+  | "queued"
   | "running"
   | "success"
   | "partial_success"
@@ -254,6 +256,9 @@ export type SftpProgress = {
   targetName?: string | null;
   currentItemName?: string | null;
   transferred: number;
+  bytesPerSecond: number | null;
+  durationMs: number | null;
+  scanning: boolean;
   total?: number | null;
   completedItems: number;
   totalItems?: number | null;
